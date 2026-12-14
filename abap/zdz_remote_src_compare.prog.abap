@@ -5,11 +5,18 @@
 *& system (e.g. B4D) and a target system (e.g. B4Q/B4P) via an RFC
 *& destination from SM59.
 *&
-*& Selection: packages -> TADIR (PROG, CLAS, INTF, FUGR)
+*& Selection: packages -> local TADIR (PROG, CLAS, INTF, FUGR)
 *&            -> resolved down to include level
 *&            -> local source (READ REPORT) vs. remote source
 *&               (version management, same path as RSVRSRS3)
+*&            The target system is read by INCLUDE NAME only. The
+*&            package assignment in the target system is not used, so
+*&            an object in a different package there is still found.
 *& Output:    ALV with one status per include, hotspot -> RSVRSRS3
+*&            Optional Markdown export (PC and/or application server)
+*&            with a summary table and a unified diff of the RAW text
+*&            for every include that differs or is missing in the
+*&            target. Intended for human review and AI analysis.
 *&
 *& Dry run:   resolves the selection and counts objects/includes and
 *&            local lines without reading anything from the target.
@@ -19,14 +26,24 @@
 *&       DESTINATION (see method READ_REMOTE).
 *&  (A2) Version number of the active version is '00000'.
 *&  (A3) Parameter names of RSVRSRS3 (see method SHOW_DIFF).
+*&  (A4) SVRS_COMPUTE_DELTA_REPS (used by RSVRSRS3, FORM GET_DELTA):
+*&       NUMBER refers to the line in the OLD text; flag 'D' = old line
+*&       deleted, 'I' = new line inserted before that old line,
+*&       'U' = old line replaced (LINE holds the old text). Probed with
+*&       a test class (old a..f vs. new with delete/insert/update).
 *&
 *& Out of scope (version 1): objects that exist only in the target
-*& system; DDIC; screens; text elements; customizing.
+*& system; package assignment in the target; DDIC; screens; text
+*& elements; customizing.
 *&---------------------------------------------------------------------*
 REPORT zdz_remote_src_compare.
 
 TABLES tadir.
-DATA gv_incl TYPE progname.
+DATA gv_incl     TYPE progname.
+DATA gv_fname    TYPE string.
+DATA gv_fpath    TYPE string.
+DATA gv_ffull    TYPE string.
+DATA gv_faction  TYPE i.
 
 *----------------------------------------------------------------------*
 * Selection screen
@@ -49,6 +66,13 @@ SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE TEXT-b02.
   PARAMETERS p_equal AS CHECKBOX DEFAULT ' '. " Show identical includes
 SELECTION-SCREEN END OF BLOCK b2.
 
+SELECTION-SCREEN BEGIN OF BLOCK b3 WITH FRAME TITLE TEXT-b03.
+  PARAMETERS p_xpc  TYPE string LOWER CASE. " Export file on PC (.md), dialog only
+  PARAMETERS p_xsrv TYPE string LOWER CASE. " Export file on application server (.md)
+  PARAMETERS p_ctx  TYPE i DEFAULT 3.       " Context lines around each change
+  PARAMETERS p_xmax TYPE i DEFAULT 400.     " Max. diff lines per include (0 = no limit)
+SELECTION-SCREEN END OF BLOCK b3.
+
 INITIALIZATION.
   s_type[] = VALUE #( sign = 'I' option = 'EQ'
                       ( low = 'PROG' ) ( low = 'CLAS' )
@@ -59,9 +83,26 @@ INITIALIZATION.
                       ( low = 'LZ*' )    ( low = 'LY*' )
                       ( low = 'SAPLZ*' ) ( low = 'SAPLY*' ) ).
 
-AT SELECTION-SCREEN ON p_max.
-  IF p_max < 0.
-    MESSAGE 'Maximum number of objects must not be negative' TYPE 'E'.
+AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_xpc.
+  cl_gui_frontend_services=>file_save_dialog(
+    EXPORTING
+      default_extension = 'md'
+      default_file_name = 'source_compare.md'
+      file_filter       = 'Markdown (*.md)|*.md|All files (*.*)|*.*'
+    CHANGING
+      filename          = gv_fname
+      path              = gv_fpath
+      fullpath          = gv_ffull
+      user_action       = gv_faction
+    EXCEPTIONS
+      OTHERS            = 1 ).
+  IF sy-subrc = 0 AND gv_faction = cl_gui_frontend_services=>action_ok.
+    p_xpc = gv_ffull.
+  ENDIF.
+
+AT SELECTION-SCREEN.
+  IF p_max < 0 OR p_ctx < 0 OR p_xmax < 0.
+    MESSAGE 'Numeric limits must not be negative' TYPE 'E'.
   ENDIF.
 
 *----------------------------------------------------------------------*
@@ -99,6 +140,21 @@ CLASS lcl_app DEFINITION FINAL.
 
   PRIVATE SECTION.
     TYPES tt_progname TYPE STANDARD TABLE OF progname WITH EMPTY KEY.
+    TYPES:
+      BEGIN OF ty_op,
+        kind    TYPE c LENGTH 1, " ' ' equal, '-' target only, '+' local only
+        old_no  TYPE i,          " line in target (old) text
+        new_no  TYPE i,          " line in local (new) text
+        old_pos TYPE i,          " for '+': last old line before this one
+        new_pos TYPE i,          " for '-': last new line before this one
+        text    TYPE string,
+      END OF ty_op,
+      tt_op TYPE STANDARD TABLE OF ty_op WITH EMPTY KEY,
+      BEGIN OF ty_hunk,
+        from TYPE i,
+        to   TYPE i,
+      END OF ty_hunk,
+      tt_hunk TYPE STANDARD TABLE OF ty_hunk WITH EMPTY KEY.
 
     DATA mt_result      TYPE tt_result.
     DATA mt_done        TYPE HASHED TABLE OF progname WITH UNIQUE KEY table_line.
@@ -106,6 +162,10 @@ CLASS lcl_app DEFINITION FINAL.
     DATA mv_obj_total   TYPE i.
     DATA mv_obj_used    TYPE i.
     DATA mv_incl_count  TYPE i.
+    DATA mv_export      TYPE abap_bool.
+    DATA mt_export      TYPE string_table.
+    DATA mv_export_no   TYPE i.
+    DATA mv_export_info TYPE string.
 
     METHODS check_destination RETURNING VALUE(rv_ok) TYPE abap_bool.
     METHODS get_includes
@@ -134,6 +194,29 @@ CLASS lcl_app DEFINITION FINAL.
     METHODS show_diff IMPORTING iv_include TYPE progname.
     METHODS on_link_click FOR EVENT link_click OF cl_salv_events_table
       IMPORTING row column.
+    " Markdown export
+    METHODS add_export
+      IMPORTING is_result TYPE ty_result
+                it_local  TYPE string_table
+                it_remote TYPE string_table.
+    METHODS compute_ops
+      IMPORTING it_old        TYPE string_table
+                it_new        TYPE string_table
+      RETURNING VALUE(rt_ops) TYPE tt_op.
+    METHODS unified_diff
+      IMPORTING it_old          TYPE string_table
+                it_new          TYPE string_table
+                iv_old_label    TYPE string
+                iv_new_label    TYPE string
+      RETURNING VALUE(rt_lines) TYPE string_table.
+    METHODS export_document RETURNING VALUE(rt_lines) TYPE string_table.
+    METHODS write_export.
+    METHODS fmt_date
+      IMPORTING iv_date        TYPE d
+      RETURNING VALUE(rv_text) TYPE string.
+    METHODS yes_no
+      IMPORTING iv_flag        TYPE abap_bool
+      RETURNING VALUE(rv_text) TYPE string.
 ENDCLASS.
 
 CLASS lcl_app IMPLEMENTATION.
@@ -142,6 +225,9 @@ CLASS lcl_app IMPLEMENTATION.
     IF check_destination( ) = abap_false.
       RETURN.
     ENDIF.
+
+    mv_export = xsdbool( p_dry = abap_false
+                         AND ( p_xpc IS NOT INITIAL OR p_xsrv IS NOT INITIAL ) ).
 
     SELECT * FROM tadir
       WHERE pgmid    = 'R3TR'
@@ -181,6 +267,11 @@ CLASS lcl_app IMPLEMENTATION.
     ENDLOOP.
 
     mv_incl_count = lines( mt_result ).
+
+    IF mv_export = abap_true.
+      write_export( ).
+    ENDIF.
+
     IF p_equal = abap_false AND p_dry = abap_false.
       DELETE mt_result WHERE status = c_equal.
     ENDIF.
@@ -296,6 +387,7 @@ CLASS lcl_app IMPLEMENTATION.
       <r>-message = 'Local source code not readable'.
       RETURN.
     ENDIF.
+    DATA(lt_local_raw) = lt_local.
 
     normalize( CHANGING ct_source = lt_local ).
     <r>-lines_loc = lines( lt_local ).
@@ -317,12 +409,16 @@ CLASS lcl_app IMPLEMENTATION.
       WHEN 1.
         <r>-icon   = icon_yellow_light.
         <r>-status = c_missing.
+        IF mv_export = abap_true.
+          add_export( is_result = <r> it_local = lt_local_raw it_remote = VALUE #( ) ).
+        ENDIF.
         RETURN.
       WHEN OTHERS.
         <r>-icon   = icon_message_error.
         <r>-status = c_error.
         RETURN.
     ENDCASE.
+    DATA(lt_remote_raw) = lt_remote.
 
     <r>-unam_rem = ls_trdir_remote-unam.
     <r>-udat_rem = ls_trdir_remote-udat.
@@ -337,6 +433,9 @@ CLASS lcl_app IMPLEMENTATION.
       <r>-icon       = icon_red_light.
       <r>-status     = c_diff.
       <r>-first_diff = first_difference( it_a = lt_local it_b = lt_remote ).
+      IF mv_export = abap_true.
+        add_export( is_result = <r> it_local = lt_local_raw it_remote = lt_remote_raw ).
+      ENDIF.
     ENDIF.
   ENDMETHOD.
 
@@ -356,6 +455,7 @@ CLASS lcl_app IMPLEMENTATION.
     "      SVRS_GET_VERSION_LOCAL reads the active version from the
     "      repository for NULL_VERSNO/ACTI_VERSNO. '99999' (MODI_VERSNO)
     "      would be the inactive version.
+    " The target is read by include name only - its package is not used.
     DATA lt_repos TYPE STANDARD TABLE OF abaptxt255.
     DATA lt_trdir TYPE STANDARD TABLE OF trdir.
 
@@ -426,17 +526,19 @@ CLASS lcl_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD summary_text.
-    DATA(lv_includes) = mv_incl_count.
     DATA(lv_limit) = COND string(
       WHEN mv_obj_used < mv_obj_total
       THEN | (limited to { p_max } of { mv_obj_total } objects)| ).
 
     IF p_dry = abap_true.
       DATA(lv_lines) = REDUCE i( INIT n = 0 FOR r IN mt_result NEXT n = n + r-lines_loc ).
-      rv_text = |Dry run: { mv_obj_used } objects, { lv_includes } includes, |
+      rv_text = |Dry run: { mv_obj_used } objects, { mv_incl_count } includes, |
              && |{ lv_lines } lines would be compared{ lv_limit }|.
     ELSE.
-      rv_text = |{ mv_obj_used } objects, { lv_includes } includes compared{ lv_limit }|.
+      rv_text = |{ mv_obj_used } objects, { mv_incl_count } includes compared{ lv_limit }|.
+    ENDIF.
+    IF mv_export_info IS NOT INITIAL.
+      rv_text = |{ rv_text }. { mv_export_info }|.
     ENDIF.
   ENDMETHOD.
 
@@ -527,6 +629,345 @@ CLASS lcl_app IMPLEMENTATION.
     SUBMIT rsvrsrs3 WITH SELECTION-TABLE lt_params AND RETURN.
   ENDMETHOD.
 
+*----------------------------------------------------------------------*
+* Markdown export
+*----------------------------------------------------------------------*
+  METHOD add_export.
+    " One detail section per include that differs or is missing.
+    " Diffs always use the RAW source (normalization only drives the status).
+    mv_export_no = mv_export_no + 1.
+
+    APPEND |### { mv_export_no }. `{ is_result-include }` - { is_result-status }| TO mt_export.
+    APPEND `` TO mt_export.
+    APPEND |- Object: { is_result-object } `{ is_result-obj_name }`, package `{ is_result-devclass }`| TO mt_export.
+    APPEND |- { sy-sysid } (local): changed by { is_result-unam_loc } on { fmt_date( is_result-udat_loc ) }, |
+        && |{ lines( it_local ) } lines| TO mt_export.
+
+    IF is_result-status = c_missing.
+      APPEND |- { mv_remote_sid } (target): include not found| TO mt_export.
+      APPEND `` TO mt_export.
+      APPEND |Local source in { sy-sysid }| &&
+             COND string( WHEN p_xmax > 0 AND lines( it_local ) > p_xmax
+                          THEN | (first { p_xmax } of { lines( it_local ) } lines)| ) && `:` TO mt_export.
+      APPEND `` TO mt_export.
+      APPEND '````abap' TO mt_export.
+      LOOP AT it_local INTO DATA(lv_line).
+        IF p_xmax > 0 AND sy-tabix > p_xmax.
+          EXIT.
+        ENDIF.
+        APPEND lv_line TO mt_export.
+      ENDLOOP.
+      APPEND '````' TO mt_export.
+    ELSE.
+      APPEND |- { mv_remote_sid } (target): changed by { is_result-unam_rem } on { fmt_date( is_result-udat_rem ) }, |
+          && |{ lines( it_remote ) } lines| TO mt_export.
+      APPEND |- First difference after normalization: line { is_result-first_diff }| TO mt_export.
+      APPEND `` TO mt_export.
+      APPEND '````diff' TO mt_export.
+      APPEND LINES OF unified_diff( it_old       = it_remote
+                                    it_new       = it_local
+                                    iv_old_label = |{ mv_remote_sid }/{ is_result-include }|
+                                    iv_new_label = |{ sy-sysid }/{ is_result-include }| ) TO mt_export.
+      APPEND '````' TO mt_export.
+    ENDIF.
+    APPEND `` TO mt_export.
+  ENDMETHOD.
+
+  METHOD compute_ops.
+    " Line alignment from SVRS_COMPUTE_DELTA_REPS, the same delta that
+    " RSVRSRS3 displays. Semantics see header (A4).
+    " old = target (remote), new = local.
+    DATA lt_old   TYPE STANDARD TABLE OF abaptxt255 WITH EMPTY KEY.
+    DATA lt_new   TYPE STANDARD TABLE OF abaptxt255 WITH EMPTY KEY.
+    DATA lt_delta TYPE STANDARD TABLE OF vxabapt255 WITH EMPTY KEY.
+    DATA lt_tro   TYPE STANDARD TABLE OF trdir WITH EMPTY KEY.
+    DATA lt_trn   TYPE STANDARD TABLE OF trdir WITH EMPTY KEY.
+    DATA lt_trd   TYPE STANDARD TABLE OF xtrdir WITH EMPTY KEY.
+
+    lt_old = VALUE #( FOR lv_o IN it_old ( line = lv_o ) ).
+    lt_new = VALUE #( FOR lv_n IN it_new ( line = lv_n ) ).
+
+    CALL FUNCTION 'SVRS_COMPUTE_DELTA_REPS'
+      EXPORTING
+        compare_mode            = 1      " exact comparison (raw text)
+        ignore_case_differences = space
+      TABLES
+        texttab_old             = lt_old
+        texttab_new             = lt_new
+        trdirtab_old            = lt_tro
+        trdirtab_new            = lt_trn
+        trdir_delta             = lt_trd
+        text_delta              = lt_delta.
+
+    DATA(lv_left)  = 1.
+    DATA(lv_right) = 1.
+    DATA(lv_n_old) = lines( it_old ).
+    DATA(lv_n_new) = lines( it_new ).
+
+    LOOP AT lt_delta INTO DATA(ls_d).
+      " Equal lines up to the old line the delta entry refers to
+      WHILE lv_left < ls_d-number AND lv_left <= lv_n_old AND lv_right <= lv_n_new.
+        APPEND VALUE #( kind = ' ' old_no = lv_left new_no = lv_right
+                        text = it_old[ lv_left ] ) TO rt_ops.
+        lv_left  = lv_left + 1.
+        lv_right = lv_right + 1.
+      ENDWHILE.
+
+      CASE ls_d-vrsflag(1).
+        WHEN 'I'.
+          APPEND VALUE #( kind = '+' new_no = lv_right old_pos = lv_left - 1
+                          text = VALUE #( it_new[ lv_right ] OPTIONAL ) ) TO rt_ops.
+          lv_right = lv_right + 1.
+        WHEN 'D'.
+          APPEND VALUE #( kind = '-' old_no = lv_left new_pos = lv_right - 1
+                          text = VALUE #( it_old[ lv_left ] OPTIONAL ) ) TO rt_ops.
+          lv_left = lv_left + 1.
+        WHEN 'U'.
+          APPEND VALUE #( kind = '-' old_no = lv_left new_pos = lv_right - 1
+                          text = VALUE #( it_old[ lv_left ] OPTIONAL ) ) TO rt_ops.
+          APPEND VALUE #( kind = '+' new_no = lv_right old_pos = lv_left
+                          text = VALUE #( it_new[ lv_right ] OPTIONAL ) ) TO rt_ops.
+          lv_left  = lv_left + 1.
+          lv_right = lv_right + 1.
+      ENDCASE.
+    ENDLOOP.
+
+    " Remaining lines after the last delta entry
+    WHILE lv_left <= lv_n_old OR lv_right <= lv_n_new.
+      IF lv_left <= lv_n_old AND lv_right <= lv_n_new.
+        APPEND VALUE #( kind = ' ' old_no = lv_left new_no = lv_right
+                        text = it_old[ lv_left ] ) TO rt_ops.
+        lv_left  = lv_left + 1.
+        lv_right = lv_right + 1.
+      ELSEIF lv_left <= lv_n_old.
+        APPEND VALUE #( kind = '-' old_no = lv_left new_pos = lv_right - 1
+                        text = it_old[ lv_left ] ) TO rt_ops.
+        lv_left = lv_left + 1.
+      ELSE.
+        APPEND VALUE #( kind = '+' new_no = lv_right old_pos = lv_left - 1
+                        text = it_new[ lv_right ] ) TO rt_ops.
+        lv_right = lv_right + 1.
+      ENDIF.
+    ENDWHILE.
+  ENDMETHOD.
+
+  METHOD unified_diff.
+    DATA lt_changed TYPE STANDARD TABLE OF i WITH EMPTY KEY.
+    DATA lt_hunks   TYPE tt_hunk.
+    DATA lv_start   TYPE i.
+    DATA lv_end     TYPE i.
+    DATA lv_body    TYPE i.
+    DATA lv_trunc   TYPE abap_bool.
+
+    DATA(lt_ops) = compute_ops( it_old = it_old it_new = it_new ).
+    DATA(lv_n) = lines( lt_ops ).
+
+    " Consistency check: every old and every new line must appear once
+    DATA(lv_cnt_old) = REDUCE i( INIT c = 0 FOR o IN lt_ops WHERE ( kind <> '+' ) NEXT c = c + 1 ).
+    DATA(lv_cnt_new) = REDUCE i( INIT c = 0 FOR o IN lt_ops WHERE ( kind <> '-' ) NEXT c = c + 1 ).
+    IF lv_cnt_old <> lines( it_old ) OR lv_cnt_new <> lines( it_new ).
+      rt_lines = VALUE #( ( |! Diff alignment check failed ({ lv_cnt_old }/{ lines( it_old ) } old, |
+                            && |{ lv_cnt_new }/{ lines( it_new ) } new lines) - diff omitted| ) ).
+      RETURN.
+    ENDIF.
+
+    LOOP AT lt_ops TRANSPORTING NO FIELDS WHERE kind <> ' '.
+      APPEND sy-tabix TO lt_changed.
+    ENDLOOP.
+    IF lt_changed IS INITIAL.
+      rt_lines = VALUE #( ( `! No differences in the raw text` ) ).
+      RETURN.
+    ENDIF.
+
+    " Group changes into hunks with p_ctx context lines
+    LOOP AT lt_changed INTO DATA(lv_idx).
+      DATA(lv_s) = nmax( val1 = 1    val2 = lv_idx - p_ctx ).
+      DATA(lv_e) = nmin( val1 = lv_n val2 = lv_idx + p_ctx ).
+      IF lv_start = 0.
+        lv_start = lv_s.
+        lv_end   = lv_e.
+      ELSEIF lv_s <= lv_end + 1.
+        lv_end = nmax( val1 = lv_end val2 = lv_e ).
+      ELSE.
+        APPEND VALUE #( from = lv_start to = lv_end ) TO lt_hunks.
+        lv_start = lv_s.
+        lv_end   = lv_e.
+      ENDIF.
+    ENDLOOP.
+    APPEND VALUE #( from = lv_start to = lv_end ) TO lt_hunks.
+
+    APPEND |--- { iv_old_label }| TO rt_lines.
+    APPEND |+++ { iv_new_label }| TO rt_lines.
+
+    LOOP AT lt_hunks INTO DATA(ls_hunk).
+      DATA(lv_old_start) = 0.
+      DATA(lv_old_cnt)   = 0.
+      DATA(lv_new_start) = 0.
+      DATA(lv_new_cnt)   = 0.
+      LOOP AT lt_ops INTO DATA(ls_op) FROM ls_hunk-from TO ls_hunk-to.
+        IF ls_op-kind <> '+'.
+          lv_old_cnt = lv_old_cnt + 1.
+          IF lv_old_start = 0.
+            lv_old_start = ls_op-old_no.
+          ENDIF.
+        ENDIF.
+        IF ls_op-kind <> '-'.
+          lv_new_cnt = lv_new_cnt + 1.
+          IF lv_new_start = 0.
+            lv_new_start = ls_op-new_no.
+          ENDIF.
+        ENDIF.
+      ENDLOOP.
+      DATA(ls_first) = lt_ops[ ls_hunk-from ].
+      IF lv_old_cnt = 0.
+        lv_old_start = ls_first-old_pos.
+      ENDIF.
+      IF lv_new_cnt = 0.
+        lv_new_start = ls_first-new_pos.
+      ENDIF.
+
+      APPEND |@@ -{ lv_old_start },{ lv_old_cnt } +{ lv_new_start },{ lv_new_cnt } @@| TO rt_lines.
+
+      LOOP AT lt_ops INTO ls_op FROM ls_hunk-from TO ls_hunk-to.
+        IF p_xmax > 0 AND lv_body >= p_xmax.
+          lv_trunc = abap_true.
+          EXIT.
+        ENDIF.
+        " A type c blank is lost in string templates, so map explicitly
+        DATA(lv_prefix) = COND string( WHEN ls_op-kind = '-' THEN `-`
+                                       WHEN ls_op-kind = '+' THEN `+`
+                                       ELSE ` ` ).
+        APPEND |{ lv_prefix }{ ls_op-text }| TO rt_lines.
+        lv_body = lv_body + 1.
+      ENDLOOP.
+      IF lv_trunc = abap_true.
+        EXIT.
+      ENDIF.
+    ENDLOOP.
+
+    IF lv_trunc = abap_true.
+      APPEND |\\ Truncated after { p_xmax } diff lines ({ lines( lt_changed ) } changed lines in total)| TO rt_lines.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD export_document.
+    DATA(lv_equal)   = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_equal )   NEXT c = c + 1 ).
+    DATA(lv_diff)    = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_diff )    NEXT c = c + 1 ).
+    DATA(lv_missing) = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_missing ) NEXT c = c + 1 ).
+    DATA(lv_error)   = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_error )   NEXT c = c + 1 ).
+
+    DATA(lv_packages) = REDUCE string( INIT s = `` FOR p IN s_devc[]
+      NEXT s = s && COND string( WHEN s IS NOT INITIAL THEN `, ` )
+                 && |{ p-sign } { p-option } { p-low }|
+                 && COND string( WHEN p-high IS NOT INITIAL THEN | - { p-high }| ) ).
+    DATA(lv_types) = REDUCE string( INIT s = `` FOR t IN s_type[]
+      NEXT s = s && COND string( WHEN s IS NOT INITIAL THEN `, ` ) && |{ t-low }| ).
+
+    APPEND |# Source compare { sy-sysid } vs. { mv_remote_sid }| TO rt_lines.
+    APPEND `` TO rt_lines.
+    APPEND |- Generated: { sy-datum DATE = ISO } { sy-uzeit TIME = ISO } by { sy-uname } (report { sy-repid })| TO rt_lines.
+    APPEND |- Local system: { sy-sysid } client { sy-mandt }; target system: { mv_remote_sid } via RFC destination `{ p_dest }`| TO rt_lines.
+    APPEND |- Packages: { lv_packages }; object types: { lv_types }| TO rt_lines.
+    APPEND |- Objects: { mv_obj_used } of { mv_obj_total }; includes compared: { mv_incl_count }| TO rt_lines.
+    APPEND |- Result: { lv_equal } equal, { lv_diff } different, { lv_missing } missing in target, { lv_error } errors| TO rt_lines.
+    APPEND |- Status normalization: trailing blanks ignored { yes_no( p_trail ) }, blank lines ignored { yes_no( p_blank ) }, |
+        && |case ignored { yes_no( p_case ) }, comments ignored { yes_no( p_comm ) }| TO rt_lines.
+    APPEND |- Diffs show the RAW source. `-` = { mv_remote_sid } (target), `+` = { sy-sysid } (local); |
+        && |{ p_ctx } context lines, max. { p_xmax } diff lines per include (0 = no limit)| TO rt_lines.
+    APPEND |- Not covered: objects that exist only in the target, package assignment in the target, DDIC, screens, text elements, customizing| TO rt_lines.
+    APPEND `` TO rt_lines.
+
+    APPEND `## Summary` TO rt_lines.
+    APPEND `` TO rt_lines.
+    APPEND |\| Result \| Package \| Object \| Include \| Lines { sy-sysid } \| Lines { mv_remote_sid } \| |
+        && |Changed { sy-sysid } \| Changed { mv_remote_sid } \| Message \|| TO rt_lines.
+    APPEND `|---|---|---|---|---:|---:|---|---|---|` TO rt_lines.
+    LOOP AT mt_result INTO DATA(ls_r) WHERE status <> c_equal.
+      APPEND |\| { ls_r-status } \| `{ ls_r-devclass }` \| { ls_r-object } `{ ls_r-obj_name }` \| `{ ls_r-include }` \| |
+          && |{ ls_r-lines_loc } \| { ls_r-lines_rem } \| |
+          && |{ ls_r-unam_loc } { fmt_date( ls_r-udat_loc ) } \| { ls_r-unam_rem } { fmt_date( ls_r-udat_rem ) } \| |
+          && |{ ls_r-message } \|| TO rt_lines.
+    ENDLOOP.
+    IF lv_diff + lv_missing + lv_error = 0.
+      APPEND `| - | - | - | all includes equal | | | | | |` TO rt_lines.
+    ENDIF.
+    APPEND `` TO rt_lines.
+    APPEND `Line counts in the summary are after normalization.` TO rt_lines.
+    APPEND `` TO rt_lines.
+
+    APPEND `## Details` TO rt_lines.
+    APPEND `` TO rt_lines.
+    APPEND LINES OF mt_export TO rt_lines.
+  ENDMETHOD.
+
+  METHOD write_export.
+    DATA(lt_doc) = export_document( ).
+    DATA lt_info TYPE string_table.
+
+    " PC download - dialog only
+    IF p_xpc IS NOT INITIAL.
+      IF sy-batch = abap_true.
+        APPEND `PC export skipped in background` TO lt_info.
+      ELSE.
+        cl_gui_frontend_services=>gui_download(
+          EXPORTING
+            filename = p_xpc
+            filetype = 'ASC'
+            codepage = '4110'   " UTF-8
+          CHANGING
+            data_tab = lt_doc
+          EXCEPTIONS
+            OTHERS   = 1 ).
+        IF sy-subrc = 0.
+          APPEND |Exported to { p_xpc }| TO lt_info.
+        ELSE.
+          APPEND |PC export to { p_xpc } failed| TO lt_info.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+
+    " Application server - dialog and background
+    IF p_xsrv IS NOT INITIAL.
+      CALL FUNCTION 'AUTHORITY_CHECK_DATASET'
+        EXPORTING
+          program          = sy-repid
+          activity         = 'WRITE'
+          filename         = CONV authb-filename( p_xsrv )
+        EXCEPTIONS
+          no_authority     = 1
+          activity_unknown = 2
+          OTHERS           = 3.
+      IF sy-subrc <> 0.
+        APPEND |No authorization to write { p_xsrv }| TO lt_info.
+      ELSE.
+        TRY.
+            OPEN DATASET p_xsrv FOR OUTPUT IN TEXT MODE ENCODING UTF-8.
+            IF sy-subrc <> 0.
+              APPEND |Cannot open { p_xsrv } on the application server| TO lt_info.
+            ELSE.
+              LOOP AT lt_doc INTO DATA(lv_line).
+                TRANSFER lv_line TO p_xsrv.
+              ENDLOOP.
+              CLOSE DATASET p_xsrv.
+              APPEND |Exported to server file { p_xsrv }| TO lt_info.
+            ENDIF.
+          CATCH cx_sy_file_access_error INTO DATA(lx_file).
+            APPEND |Server export failed: { lx_file->get_text( ) }| TO lt_info.
+        ENDTRY.
+      ENDIF.
+    ENDIF.
+
+    mv_export_info = concat_lines_of( table = lt_info sep = `; ` ).
+  ENDMETHOD.
+
+  METHOD fmt_date.
+    rv_text = COND #( WHEN iv_date IS INITIAL THEN `-` ELSE |{ iv_date DATE = ISO }| ).
+  ENDMETHOD.
+
+  METHOD yes_no.
+    rv_text = COND #( WHEN iv_flag = abap_true THEN `yes` ELSE `no` ).
+  ENDMETHOD.
+
 ENDCLASS.
 
 START-OF-SELECTION.
@@ -537,6 +978,7 @@ START-OF-SELECTION.
 *  Text symbols
 *   B01  Selection
 *   B02  Normalization
+*   B03  Export (Markdown)
 *  Selection texts
 *   P_DEST   RFC destination (target)
 *   S_DEVC   Package
@@ -550,4 +992,8 @@ START-OF-SELECTION.
 *   P_CASE   Ignore upper/lower case
 *   P_COMM   Ignore comment lines
 *   P_EQUAL  Show identical includes
+*   P_XPC    Export file on PC (.md)
+*   P_XSRV   Export file on server (.md)
+*   P_CTX    Context lines in diff
+*   P_XMAX   Max. diff lines per include
 *----------------------------------------------------------------------*

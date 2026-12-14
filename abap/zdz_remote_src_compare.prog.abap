@@ -11,10 +11,11 @@
 *&               (Versionsverwaltung, wie RSVRSRS3)
 *& Ausgabe:   ALV mit Status je Include, Hotspot -> RSVRSRS3
 *&
-*& ANNAHMEN - vor dem ersten Lauf in SE38/RSVRSRS3 pruefen:
-*&  (A1) Remote-Baustein und Signatur: siehe Methode READ_REMOTE.
-*&  (A2) Versionsnummer der aktiven Version: '00000'.
-*&  (A3) Parameternamen von RSVRSRS3: siehe Methode SHOW_DIFF.
+*& ANNAHMEN - am 14.12.2026 gegen RSVRSRS3 in S4H (Rel. 758) geprueft:
+*&  (A1) Remote-Lesen: korrigiert auf SVRS_GET_VERSION_REPS_40 mit
+*&       Importparameter DESTINATION (siehe Methode READ_REMOTE).
+*&  (A2) Versionsnummer der aktiven Version '00000': bestaetigt.
+*&  (A3) Parameternamen von RSVRSRS3: bestaetigt (Methode SHOW_DIFF).
 *&
 *& Nicht im Umfang (Version 1): Objekte, die nur im Zielsystem
 *& existieren; DDIC; Dynpros; Textelemente; Customizing.
@@ -304,29 +305,46 @@ CLASS lcl_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD read_remote.
-    " (A1) Remote-Lesen ueber die Versionsverwaltung, analog RSVRSRS3.
-    "      In SE38 im Quelltext von RSVRSRS3 nach 'DESTINATION' suchen und
-    "      Baustein, Parameternamen und Ausnahmen hier angleichen.
-    " (A2) Versionsnummer '00000' = aktive Version (in RSVRSRS3 pruefen).
+    " (A1) VERIFIZIERT in S4H (Release 758), 14.12.2026:
+    "      RSVRSRS3 -> Include RSVCRSST, FORM GET_VERSIONS ruft
+    "      SVRS_GET_REPS_FROM_OBJECT *lokal* auf und uebergibt die
+    "      Destination als Importparameter DESTINATION (kein
+    "      CALL FUNCTION ... DESTINATION in RSVRSRS3). Fuer OBJECT_TYPE
+    "      'REPS' delegiert dieser Baustein an SVRS_GET_VERSION_REPS_40,
+    "      der intern per CALL FUNCTION ... DESTINATION remote liest.
+    "      Wir rufen SVRS_GET_VERSION_REPS_40 direkt auf: gleicher Weg,
+    "      aber die Ausnahmen SYSTEM_FAILURE / COMMUNICATION_FAILURE
+    "      bleiben getrennt. Der Wrapper wuerde sie auf NO_VERSION
+    "      abbilden, ein Verbindungsfehler saehe dann aus wie "fehlt im Ziel".
+    " (A2) VERIFIZIERT: Include RSVCVDCT, NULL_VERSNO = '00000';
+    "      SVRS_GET_VERSION_LOCAL liest bei NULL_VERSNO/ACTI_VERSNO die
+    "      aktive Fassung aus dem Repository. '99999' (MODI_VERSNO) waere
+    "      die inaktive Fassung.
     DATA lt_repos TYPE STANDARD TABLE OF abaptxt255.
     DATA lt_trdir TYPE STANDARD TABLE OF trdir.
 
     CLEAR: et_source, es_trdir, ev_message.
 
-    CALL FUNCTION 'SVRS_GET_REPS_FROM_OBJECT' DESTINATION p_dest
+    CALL FUNCTION 'SVRS_GET_VERSION_REPS_40'
       EXPORTING
-        object_name           = CONV versobjnam( iv_include )
-        object_type           = 'REPS'
+        destination           = p_dest
+        object_name           = CONV vrsd-objname( iv_include )
         versno                = '00000'
       TABLES
         repos_tab             = lt_repos
         trdir_tab             = lt_trdir
       EXCEPTIONS
         no_version            = 1
-        system_failure        = 2 MESSAGE ev_message
-        communication_failure = 3 MESSAGE ev_message
+        system_failure        = 2
+        communication_failure = 3
         OTHERS                = 4.
     ev_subrc = sy-subrc.
+    IF ev_subrc > 1 AND sy-msgid IS NOT INITIAL.
+      MESSAGE ID sy-msgid TYPE 'S' NUMBER sy-msgno
+              WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4 INTO ev_message.
+    ELSEIF ev_subrc > 1.
+      ev_message = |RFC-Fehler { ev_subrc } beim Lesen von { iv_include }|.
+    ENDIF.
 
     IF ev_subrc = 0 AND lt_repos IS INITIAL AND lt_trdir IS INITIAL.
       ev_subrc = 1. " leer zurueck = im Ziel nicht vorhanden
@@ -406,9 +424,12 @@ CLASS lcl_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD show_diff.
-    " (A3) Parameternamen aus dem Selektionsbild von RSVRSRS3 (Screenshot).
-    "      Seite 1 = Zielsystem (remote), Seite 2 = lokal.
-    "      Unbekannte Namen werden von SUBMIT ignoriert -> in SE38 pruefen.
+    " (A3) VERIFIZIERT in RSVRSRS3 (PARAMETERS-Block am Programmanfang):
+    "      OBJNAME, OBJNAM2, OBJTYP1, OBJTYP2, VERSNO1, VERSNO2,
+    "      INFOLN1A/B, INFOLN2A/B, LOG_DST1, LOG_DEST, REM_SYS1, REM_SYST.
+    "      Nur LOG_DST1 gesetzt -> REMOTE_COMP = TRUE, SORT_VERS = FALSE:
+    "      links = Seite 2 (lokal), rechts = Seite 1 (LOG_DST1 = Ziel).
+    "      REM_SYS1 dient nur der Anzeige (REMSYST_RGT).
     DATA(lt_params) = VALUE rsparams_tt(
       kind = 'P' sign = 'I' option = 'EQ'
       ( selname = 'OBJNAME'  low = iv_include )

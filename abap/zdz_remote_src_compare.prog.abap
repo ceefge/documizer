@@ -34,6 +34,18 @@
 *&       deleted, 'I' = new line inserted before that old line,
 *&       'U' = old line replaced (LINE holds the old text). Probed with
 *&       a test class (old a..f vs. new with delete/insert/update).
+*&  (A5) FIX after the first B4D/B4Q run: SVRS_GET_VERSION_REPS_40
+*&       (object type REPS) returns NO_VERSION (message EU 530) for
+*&       class and interface includes (...====CP/CU/CM001 etc.), so all
+*&       of them were wrongly reported as MISSING. Verified in S4H with
+*&       CL_ABAP_TYPEDESCR=============CP. Class/interface includes are
+*&       now read with RPY_PROGRAM_READ (RFC-enabled, READ REPORT on the
+*&       target, WITH_LOWERCASE = 'X' - otherwise the source is
+*&       converted to upper case). For programs and function groups a
+*&       NO_VERSION from version management is double-checked with
+*&       RPY_PROGRAM_READ before MISSING is reported. Column 'Read via'
+*&       shows the path (VRS = version management, RPY = RPY_PROGRAM_READ).
+*&       RPY_PROGRAM_READ checks S_DEVELOP display authorization.
 *&
 *& Out of scope (version 1): objects that exist only in the target
 *& system; DDIC; screens; text elements; customizing.
@@ -130,6 +142,7 @@ CLASS lcl_app DEFINITION FINAL.
         unam_rem   TYPE trdir-unam,
         udat_rem   TYPE trdir-udat,
         message    TYPE char255,
+        via        TYPE c LENGTH 3, " VRS version management, RPY RPY_PROGRAM_READ
       END OF ty_result,
       tt_result TYPE STANDARD TABLE OF ty_result WITH EMPTY KEY.
 
@@ -195,6 +208,20 @@ CLASS lcl_app DEFINITION FINAL.
       RETURNING VALUE(rs_pkg) TYPE ty_pkg.
     METHODS read_remote
       IMPORTING iv_include TYPE progname
+                iv_object  TYPE trobjtype
+      EXPORTING et_source  TYPE string_table
+                es_trdir   TYPE trdir
+                ev_subrc   TYPE sysubrc
+                ev_message TYPE char255
+                ev_via     TYPE char3.
+    METHODS read_remote_vrs
+      IMPORTING iv_include TYPE progname
+      EXPORTING et_source  TYPE string_table
+                es_trdir   TYPE trdir
+                ev_subrc   TYPE sysubrc
+                ev_message TYPE char255.
+    METHODS read_remote_rpy
+      IMPORTING iv_include TYPE progname
       EXPORTING et_source  TYPE string_table
                 es_trdir   TYPE trdir
                 ev_subrc   TYPE sysubrc
@@ -211,6 +238,7 @@ CLASS lcl_app DEFINITION FINAL.
                 iv_column  TYPE lvc_fname
                 iv_text    TYPE csequence.
     METHODS show_diff IMPORTING iv_include TYPE progname.
+    METHODS show_diff_popup IMPORTING is_result TYPE ty_result.
     METHODS on_link_click FOR EVENT link_click OF cl_salv_events_table
       IMPORTING row column.
     " Markdown export
@@ -493,10 +521,12 @@ CLASS lcl_app IMPLEMENTATION.
     ENDIF.
 
     read_remote( EXPORTING iv_include = iv_include
+                           iv_object  = is_tadir-object
                  IMPORTING et_source  = DATA(lt_remote)
                            es_trdir   = DATA(ls_trdir_remote)
                            ev_subrc   = DATA(lv_subrc)
-                           ev_message = <r>-message ).
+                           ev_message = <r>-message
+                           ev_via     = <r>-via ).
 
     IF <r>-pkg_diff = abap_true.
       DATA(lv_pkg_note) = COND string(
@@ -541,6 +571,40 @@ CLASS lcl_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD read_remote.
+    " Class and interface includes cannot be read via version management
+    " with object type REPS (A5) - read them with RPY_PROGRAM_READ.
+    " Programs and function groups: version management first (same path
+    " as RSVRSRS3); a NO_VERSION is double-checked with RPY_PROGRAM_READ.
+    " The target is read by include name only - its package is not used.
+    CLEAR: et_source, es_trdir, ev_subrc, ev_message, ev_via.
+
+    IF iv_object = 'CLAS' OR iv_object = 'INTF'.
+      ev_via = 'RPY'.
+      read_remote_rpy( EXPORTING iv_include = iv_include
+                       IMPORTING et_source  = et_source
+                                 es_trdir   = es_trdir
+                                 ev_subrc   = ev_subrc
+                                 ev_message = ev_message ).
+      RETURN.
+    ENDIF.
+
+    ev_via = 'VRS'.
+    read_remote_vrs( EXPORTING iv_include = iv_include
+                     IMPORTING et_source  = et_source
+                               es_trdir   = es_trdir
+                               ev_subrc   = ev_subrc
+                               ev_message = ev_message ).
+    IF ev_subrc = 1.
+      ev_via = 'RPY'.
+      read_remote_rpy( EXPORTING iv_include = iv_include
+                       IMPORTING et_source  = et_source
+                                 es_trdir   = es_trdir
+                                 ev_subrc   = ev_subrc
+                                 ev_message = ev_message ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD read_remote_vrs.
     " (A1) VERIFIED in S4H (release 758), 14.12.2026:
     "      RSVRSRS3 -> include RSVCRSST, FORM GET_VERSIONS calls
     "      SVRS_GET_REPS_FROM_OBJECT *locally* and passes the destination
@@ -556,7 +620,6 @@ CLASS lcl_app IMPLEMENTATION.
     "      SVRS_GET_VERSION_LOCAL reads the active version from the
     "      repository for NULL_VERSNO/ACTI_VERSNO. '99999' (MODI_VERSNO)
     "      would be the inactive version.
-    " The target is read by include name only - its package is not used.
     DATA lt_repos TYPE STANDARD TABLE OF abaptxt255.
     DATA lt_trdir TYPE STANDARD TABLE OF trdir.
 
@@ -597,6 +660,58 @@ CLASS lcl_app IMPLEMENTATION.
 
     et_source = VALUE #( FOR ls_line IN lt_repos ( CONV string( ls_line-line ) ) ).
     es_trdir  = VALUE #( lt_trdir[ 1 ] OPTIONAL ).
+  ENDMETHOD.
+
+  METHOD read_remote_rpy.
+    " (A5) RPY_PROGRAM_READ in the target: READ REPORT of the include
+    "      (active version for a user without inactive versions, i.e. the
+    "      RFC user in Q/P). WITH_LOWERCASE = 'X' keeps the original case.
+    "      NOT_FOUND = no TRDIR entry in the target.
+    DATA lt_src  TYPE STANDARD TABLE OF abaptxt255.
+    DATA ls_info TYPE rpy_prog.
+    DATA lv_msg  TYPE char255.
+
+    CLEAR: et_source, es_trdir, ev_message.
+
+    CALL FUNCTION 'RPY_PROGRAM_READ' DESTINATION p_dest
+      EXPORTING
+        program_name          = CONV rpy_prog-progname( iv_include )
+        with_includelist      = space
+        only_source           = abap_true
+        with_lowercase        = abap_true
+      IMPORTING
+        prog_inf              = ls_info
+      TABLES
+        source_extended       = lt_src
+      EXCEPTIONS
+        cancelled             = 1
+        not_found             = 2
+        permission_error      = 3
+        system_failure        = 4 MESSAGE lv_msg
+        communication_failure = 5 MESSAGE lv_msg
+        OTHERS                = 6.
+    CASE sy-subrc.
+      WHEN 0.
+        ev_subrc = 0.
+      WHEN 2.
+        ev_subrc = 1.
+        RETURN.
+      WHEN 3.
+        ev_subrc   = 4.
+        ev_message = |No display authorization (S_DEVELOP) for { iv_include } in { mv_remote_sid }|.
+        RETURN.
+      WHEN 4 OR 5.
+        ev_subrc   = sy-subrc - 2. " 2 system failure, 3 communication failure
+        ev_message = |RFC error reading { iv_include } from { p_dest }: { lv_msg }|.
+        RETURN.
+      WHEN OTHERS.
+        ev_subrc   = 4.
+        ev_message = |RPY_PROGRAM_READ failed for { iv_include } (rc { sy-subrc })|.
+        RETURN.
+    ENDCASE.
+
+    et_source = VALUE #( FOR ls_line IN lt_src ( CONV string( ls_line-line ) ) ).
+    es_trdir  = VALUE #( name = iv_include unam = ls_info-mod_user udat = ls_info-mod_date ).
   ENDMETHOD.
 
   METHOD normalize.
@@ -681,6 +796,7 @@ CLASS lcl_app IMPLEMENTATION.
     set_column_text( io_columns = lo_cols iv_column = 'UNAM_REM'   iv_text = |Changed by { mv_remote_sid }| ).
     set_column_text( io_columns = lo_cols iv_column = 'UDAT_REM'   iv_text = |Changed on { mv_remote_sid }| ).
     set_column_text( io_columns = lo_cols iv_column = 'MESSAGE'    iv_text = 'Message' ).
+    set_column_text( io_columns = lo_cols iv_column = 'VIA'        iv_text = 'Read via' ).
 
     TRY.
         IF p_dry = abap_true.
@@ -691,6 +807,7 @@ CLASS lcl_app IMPLEMENTATION.
           lo_cols->get_column( 'UDAT_REM' )->set_visible( abap_false ).
           lo_cols->get_column( 'DEVCLASS_REM' )->set_visible( abap_false ).
           lo_cols->get_column( 'PKG_DIFF' )->set_visible( abap_false ).
+          lo_cols->get_column( 'VIA' )->set_visible( abap_false ).
         ELSE.
           CAST cl_salv_column_table( lo_cols->get_column( 'PKG_DIFF' )
             )->set_cell_type( if_salv_c_cell_type=>checkbox ).
@@ -718,8 +835,53 @@ CLASS lcl_app IMPLEMENTATION.
   METHOD on_link_click.
     READ TABLE mt_result INTO DATA(ls_r) INDEX row.
     IF sy-subrc = 0 AND column = 'INCLUDE' AND p_dry = abap_false.
-      show_diff( ls_r-include ).
+      IF ls_r-via = 'RPY'.
+        " RSVRSRS3 cannot read class/interface includes as REPS (A5)
+        show_diff_popup( ls_r ).
+      ELSE.
+        show_diff( ls_r-include ).
+      ENDIF.
     ENDIF.
+  ENDMETHOD.
+
+  METHOD show_diff_popup.
+    TYPES: BEGIN OF ty_txt,
+             line TYPE c LENGTH 255,
+           END OF ty_txt.
+    DATA lt_local TYPE string_table.
+    DATA lt_txt   TYPE STANDARD TABLE OF ty_txt WITH EMPTY KEY.
+
+    READ REPORT is_result-include INTO lt_local STATE 'A'.
+    read_remote( EXPORTING iv_include = is_result-include
+                           iv_object  = is_result-object
+                 IMPORTING et_source  = DATA(lt_remote)
+                           ev_subrc   = DATA(lv_subrc)
+                           ev_message = DATA(lv_message) ).
+    IF lv_subrc = 1.
+      MESSAGE |{ is_result-include } does not exist in { mv_remote_sid }| TYPE 'S'.
+      RETURN.
+    ELSEIF lv_subrc <> 0.
+      MESSAGE lv_message TYPE 'S' DISPLAY LIKE 'E'.
+      RETURN.
+    ENDIF.
+
+    lt_txt = VALUE #( FOR lv_l IN unified_diff( it_old       = lt_remote
+                                                 it_new       = lt_local
+                                                 iv_old_label = |{ mv_remote_sid }/{ is_result-include }|
+                                                 iv_new_label = |{ sy-sysid }/{ is_result-include }| )
+                      ( line = lv_l ) ).
+    TRY.
+        cl_salv_table=>factory( IMPORTING r_salv_table = DATA(lo_pop)
+                                CHANGING  t_table      = lt_txt ).
+        lo_pop->set_screen_popup( start_column = 5  end_column = 200
+                                  start_line   = 3  end_line   = 35 ).
+        lo_pop->get_display_settings( )->set_list_header(
+          CONV #( |Raw diff { mv_remote_sid } (-) vs. { sy-sysid } (+): { is_result-include }| ) ).
+        lo_pop->get_columns( )->set_optimize( abap_true ).
+        lo_pop->display( ).
+      CATCH cx_salv_msg.
+        MESSAGE 'Diff display failed' TYPE 'S' DISPLAY LIKE 'E'.
+    ENDTRY.
   ENDMETHOD.
 
   METHOD show_diff.
@@ -759,7 +921,7 @@ CLASS lcl_app IMPLEMENTATION.
                         WHEN is_result-pkg_diff = abap_true
                           THEN | (in { mv_remote_sid }: `{ is_result-devclass_rem }`)| ) TO mt_export.
     APPEND |- { sy-sysid } (local): changed by { is_result-unam_loc } on { fmt_date( is_result-udat_loc ) }, |
-        && |{ lines( it_local ) } lines| TO mt_export.
+        && |{ lines( it_local ) } lines; target read via { is_result-via }| TO mt_export.
 
     IF is_result-status = c_missing.
       APPEND |- { mv_remote_sid } (target): include not found| TO mt_export.
@@ -995,6 +1157,8 @@ CLASS lcl_app IMPLEMENTATION.
     APPEND |- Package differences (objects): { COND string( WHEN mv_pkg_off = abap_true THEN `not checked - ` && mv_pkg_info
                                                             ELSE |{ lines( mt_pkg_diff ) }| ) }| TO rt_lines.
     APPEND |- The target is read by include name, so a different package in the target does not cause MISSING| TO rt_lines.
+    APPEND |- Read path: programs/function groups via version management (as RSVRSRS3), class/interface includes |
+        && |via RPY_PROGRAM_READ; MISSING is only reported when both paths find nothing| TO rt_lines.
     APPEND |- Not covered: objects that exist only in the target, DDIC, screens, text elements, customizing| TO rt_lines.
     APPEND `` TO rt_lines.
 

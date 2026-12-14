@@ -12,6 +12,9 @@
 *&            The target system is read by INCLUDE NAME only. The
 *&            package assignment in the target system is not used, so
 *&            an object in a different package there is still found.
+*&            Separately, the target TADIR is read per object (via
+*&            RFC_READ_TABLE) to report a different package assignment
+*&            or a missing TADIR entry. Such rows are always shown.
 *& Output:    ALV with one status per include, hotspot -> RSVRSRS3
 *&            Optional Markdown export (PC and/or application server)
 *&            with a summary table and a unified diff of the RAW text
@@ -33,8 +36,7 @@
 *&       a test class (old a..f vs. new with delete/insert/update).
 *&
 *& Out of scope (version 1): objects that exist only in the target
-*& system; package assignment in the target; DDIC; screens; text
-*& elements; customizing.
+*& system; DDIC; screens; text elements; customizing.
 *&---------------------------------------------------------------------*
 REPORT zdz_remote_src_compare.
 
@@ -115,6 +117,8 @@ CLASS lcl_app DEFINITION FINAL.
         icon       TYPE icon_d,
         status     TYPE char20,
         devclass   TYPE devclass,
+        devclass_rem TYPE devclass,
+        pkg_diff   TYPE abap_bool,
         object     TYPE trobjtype,
         obj_name   TYPE sobj_name,
         include    TYPE progname,
@@ -154,7 +158,15 @@ CLASS lcl_app DEFINITION FINAL.
         from TYPE i,
         to   TYPE i,
       END OF ty_hunk,
-      tt_hunk TYPE STANDARD TABLE OF ty_hunk WITH EMPTY KEY.
+      tt_hunk TYPE STANDARD TABLE OF ty_hunk WITH EMPTY KEY,
+      BEGIN OF ty_pkg,
+        object       TYPE trobjtype,
+        obj_name     TYPE sobj_name,
+        devclass     TYPE devclass,
+        devclass_rem TYPE devclass,
+        state        TYPE c LENGTH 1, " F found, N no TADIR entry, U unknown
+      END OF ty_pkg,
+      tt_pkg TYPE STANDARD TABLE OF ty_pkg WITH EMPTY KEY.
 
     DATA mt_result      TYPE tt_result.
     DATA mt_done        TYPE HASHED TABLE OF progname WITH UNIQUE KEY table_line.
@@ -166,6 +178,9 @@ CLASS lcl_app DEFINITION FINAL.
     DATA mt_export      TYPE string_table.
     DATA mv_export_no   TYPE i.
     DATA mv_export_info TYPE string.
+    DATA mt_pkg_diff    TYPE tt_pkg.
+    DATA mv_pkg_off     TYPE abap_bool.
+    DATA mv_pkg_info    TYPE string.
 
     METHODS check_destination RETURNING VALUE(rv_ok) TYPE abap_bool.
     METHODS get_includes
@@ -173,7 +188,11 @@ CLASS lcl_app DEFINITION FINAL.
       RETURNING VALUE(rt_includes) TYPE tt_progname.
     METHODS compare_include
       IMPORTING is_tadir   TYPE tadir
+                is_pkg     TYPE ty_pkg
                 iv_include TYPE progname.
+    METHODS get_remote_package
+      IMPORTING is_tadir      TYPE tadir
+      RETURNING VALUE(rs_pkg) TYPE ty_pkg.
     METHODS read_remote
       IMPORTING iv_include TYPE progname
       EXPORTING et_source  TYPE string_table
@@ -257,11 +276,24 @@ CLASS lcl_app IMPLEMENTATION.
         i_total              = mv_obj_used
         i_output_immediately = abap_false ).
 
+      " Package assignment in the target (not in a dry run)
+      DATA(ls_pkg) = VALUE ty_pkg( object   = ls_tadir-object
+                                   obj_name = ls_tadir-obj_name
+                                   devclass = ls_tadir-devclass
+                                   state    = 'U' ).
+      IF p_dry = abap_false.
+        ls_pkg = get_remote_package( ls_tadir ).
+        IF ls_pkg-state = 'N'
+        OR ( ls_pkg-state = 'F' AND ls_pkg-devclass_rem <> ls_pkg-devclass ).
+          APPEND ls_pkg TO mt_pkg_diff.
+        ENDIF.
+      ENDIF.
+
       LOOP AT get_includes( ls_tadir ) INTO DATA(lv_include).
         " Compare includes shared by several objects only once
         INSERT lv_include INTO TABLE mt_done.
         IF sy-subrc = 0.
-          compare_include( is_tadir = ls_tadir iv_include = lv_include ).
+          compare_include( is_tadir = ls_tadir is_pkg = ls_pkg iv_include = lv_include ).
         ENDIF.
       ENDLOOP.
     ENDLOOP.
@@ -273,7 +305,8 @@ CLASS lcl_app IMPLEMENTATION.
     ENDIF.
 
     IF p_equal = abap_false AND p_dry = abap_false.
-      DELETE mt_result WHERE status = c_equal.
+      " Rows with a package difference are always kept
+      DELETE mt_result WHERE status = c_equal AND pkg_diff = abap_false.
     ENDIF.
 
     MESSAGE summary_text( ) TYPE 'S'.
@@ -361,6 +394,63 @@ CLASS lcl_app IMPLEMENTATION.
     ENDIF.
   ENDMETHOD.
 
+  METHOD get_remote_package.
+    " Reads TADIR-DEVCLASS of the object in the target system.
+    " No parentheses in the WHERE clause (blocked in some systems).
+    " If the read fails once (e.g. no authorization), the check is
+    " switched off for the rest of the run.
+    DATA lt_options TYPE STANDARD TABLE OF rfc_db_opt WITH EMPTY KEY.
+    DATA lt_fields  TYPE STANDARD TABLE OF rfc_db_fld WITH EMPTY KEY.
+    DATA lt_data    TYPE STANDARD TABLE OF tab512 WITH EMPTY KEY.
+    DATA lv_msg     TYPE char255.
+
+    rs_pkg = VALUE #( object   = is_tadir-object
+                      obj_name = is_tadir-obj_name
+                      devclass = is_tadir-devclass
+                      state    = 'U' ).
+    IF mv_pkg_off = abap_true.
+      RETURN.
+    ENDIF.
+
+    lt_options = VALUE #( ( text = |PGMID = 'R3TR' AND OBJECT = '{ is_tadir-object }'| )
+                          ( text = |AND OBJ_NAME = '{ is_tadir-obj_name }'| ) ).
+    lt_fields  = VALUE #( ( fieldname = 'DEVCLASS' ) ).
+
+    CALL FUNCTION 'RFC_READ_TABLE' DESTINATION p_dest
+      EXPORTING
+        query_table           = 'TADIR'
+        rowcount              = 1
+      TABLES
+        options               = lt_options
+        fields                = lt_fields
+        data                  = lt_data
+      EXCEPTIONS
+        table_not_available   = 1
+        table_without_data    = 2
+        option_not_valid      = 3
+        field_not_valid       = 4
+        not_authorized        = 5
+        data_buffer_exceeded  = 6
+        system_failure        = 7 MESSAGE lv_msg
+        communication_failure = 8 MESSAGE lv_msg
+        OTHERS                = 9.
+    CASE sy-subrc.
+      WHEN 0.
+        IF lt_data IS INITIAL.
+          rs_pkg-state = 'N'.
+        ELSE.
+          rs_pkg-state        = 'F'.
+          rs_pkg-devclass_rem = condense( CONV string( lt_data[ 1 ]-wa ) ).
+        ENDIF.
+      WHEN 2.
+        rs_pkg-state = 'N'.
+      WHEN OTHERS.
+        mv_pkg_off  = abap_true.
+        mv_pkg_info = |Package check in { mv_remote_sid } switched off: RFC_READ_TABLE on TADIR failed |
+                   && |(rc { sy-subrc }{ COND string( WHEN lv_msg IS NOT INITIAL THEN |, { lv_msg }| ) })|.
+    ENDCASE.
+  ENDMETHOD.
+
   METHOD compare_include.
     DATA lt_local TYPE string_table.
 
@@ -379,6 +469,9 @@ CLASS lcl_app IMPLEMENTATION.
     <r>-include  = iv_include.
     <r>-unam_loc = ls_trdir_local-unam.
     <r>-udat_loc = ls_trdir_local-udat.
+    <r>-devclass_rem = is_pkg-devclass_rem.
+    <r>-pkg_diff = xsdbool( is_pkg-state = 'N'
+                            OR ( is_pkg-state = 'F' AND is_pkg-devclass_rem <> is_pkg-devclass ) ).
 
     READ REPORT iv_include INTO lt_local STATE 'A'.
     IF sy-subrc <> 0.
@@ -404,6 +497,14 @@ CLASS lcl_app IMPLEMENTATION.
                            es_trdir   = DATA(ls_trdir_remote)
                            ev_subrc   = DATA(lv_subrc)
                            ev_message = <r>-message ).
+
+    IF <r>-pkg_diff = abap_true.
+      DATA(lv_pkg_note) = COND string(
+        WHEN is_pkg-state = 'N' THEN |No TADIR entry in { mv_remote_sid }|
+        ELSE |Package in { mv_remote_sid }: { is_pkg-devclass_rem }| ).
+      <r>-message = COND #( WHEN <r>-message IS INITIAL THEN lv_pkg_note
+                            ELSE |{ lv_pkg_note }; { <r>-message }| ).
+    ENDIF.
     CASE lv_subrc.
       WHEN 0.
       WHEN 1.
@@ -537,6 +638,12 @@ CLASS lcl_app IMPLEMENTATION.
     ELSE.
       rv_text = |{ mv_obj_used } objects, { mv_incl_count } includes compared{ lv_limit }|.
     ENDIF.
+    IF p_dry = abap_false AND mv_pkg_off = abap_false.
+      rv_text = |{ rv_text }, { lines( mt_pkg_diff ) } package differences|.
+    ENDIF.
+    IF mv_pkg_info IS NOT INITIAL.
+      rv_text = |{ rv_text }. { mv_pkg_info }|.
+    ENDIF.
     IF mv_export_info IS NOT INITIAL.
       rv_text = |{ rv_text }. { mv_export_info }|.
     ENDIF.
@@ -563,6 +670,9 @@ CLASS lcl_app IMPLEMENTATION.
     set_column_text( io_columns = lo_cols iv_column = 'ICON'       iv_text = 'Status' ).
     set_column_text( io_columns = lo_cols iv_column = 'STATUS'     iv_text = 'Result' ).
     set_column_text( io_columns = lo_cols iv_column = 'INCLUDE'    iv_text = 'Include' ).
+    set_column_text( io_columns = lo_cols iv_column = 'DEVCLASS'   iv_text = |Package { sy-sysid }| ).
+    set_column_text( io_columns = lo_cols iv_column = 'DEVCLASS_REM' iv_text = |Package { mv_remote_sid }| ).
+    set_column_text( io_columns = lo_cols iv_column = 'PKG_DIFF'   iv_text = 'Pkg differs' ).
     set_column_text( io_columns = lo_cols iv_column = 'LINES_LOC'  iv_text = |Lines { sy-sysid }| ).
     set_column_text( io_columns = lo_cols iv_column = 'LINES_REM'  iv_text = |Lines { mv_remote_sid }| ).
     set_column_text( io_columns = lo_cols iv_column = 'FIRST_DIFF' iv_text = '1st diff line' ).
@@ -579,7 +689,11 @@ CLASS lcl_app IMPLEMENTATION.
           lo_cols->get_column( 'FIRST_DIFF' )->set_visible( abap_false ).
           lo_cols->get_column( 'UNAM_REM' )->set_visible( abap_false ).
           lo_cols->get_column( 'UDAT_REM' )->set_visible( abap_false ).
+          lo_cols->get_column( 'DEVCLASS_REM' )->set_visible( abap_false ).
+          lo_cols->get_column( 'PKG_DIFF' )->set_visible( abap_false ).
         ELSE.
+          CAST cl_salv_column_table( lo_cols->get_column( 'PKG_DIFF' )
+            )->set_cell_type( if_salv_c_cell_type=>checkbox ).
           CAST cl_salv_column_table( lo_cols->get_column( 'INCLUDE' )
             )->set_cell_type( if_salv_c_cell_type=>hotspot ).
         ENDIF.
@@ -639,7 +753,11 @@ CLASS lcl_app IMPLEMENTATION.
 
     APPEND |### { mv_export_no }. `{ is_result-include }` - { is_result-status }| TO mt_export.
     APPEND `` TO mt_export.
-    APPEND |- Object: { is_result-object } `{ is_result-obj_name }`, package `{ is_result-devclass }`| TO mt_export.
+    APPEND |- Object: { is_result-object } `{ is_result-obj_name }`, package `{ is_result-devclass }`|
+        && COND string( WHEN is_result-pkg_diff = abap_true AND is_result-devclass_rem IS INITIAL
+                          THEN | (no TADIR entry in { mv_remote_sid })|
+                        WHEN is_result-pkg_diff = abap_true
+                          THEN | (in { mv_remote_sid }: `{ is_result-devclass_rem }`)| ) TO mt_export.
     APPEND |- { sy-sysid } (local): changed by { is_result-unam_loc } on { fmt_date( is_result-udat_loc ) }, |
         && |{ lines( it_local ) } lines| TO mt_export.
 
@@ -874,26 +992,45 @@ CLASS lcl_app IMPLEMENTATION.
         && |case ignored { yes_no( p_case ) }, comments ignored { yes_no( p_comm ) }| TO rt_lines.
     APPEND |- Diffs show the RAW source. `-` = { mv_remote_sid } (target), `+` = { sy-sysid } (local); |
         && |{ p_ctx } context lines, max. { p_xmax } diff lines per include (0 = no limit)| TO rt_lines.
-    APPEND |- Not covered: objects that exist only in the target, package assignment in the target, DDIC, screens, text elements, customizing| TO rt_lines.
+    APPEND |- Package differences (objects): { COND string( WHEN mv_pkg_off = abap_true THEN `not checked - ` && mv_pkg_info
+                                                            ELSE |{ lines( mt_pkg_diff ) }| ) }| TO rt_lines.
+    APPEND |- The target is read by include name, so a different package in the target does not cause MISSING| TO rt_lines.
+    APPEND |- Not covered: objects that exist only in the target, DDIC, screens, text elements, customizing| TO rt_lines.
     APPEND `` TO rt_lines.
 
     APPEND `## Summary` TO rt_lines.
     APPEND `` TO rt_lines.
-    APPEND |\| Result \| Package \| Object \| Include \| Lines { sy-sysid } \| Lines { mv_remote_sid } \| |
+    APPEND |\| Result \| Package { sy-sysid } \| Package { mv_remote_sid } \| Object \| Include \| |
+        && |Lines { sy-sysid } \| Lines { mv_remote_sid } \| |
         && |Changed { sy-sysid } \| Changed { mv_remote_sid } \| Message \|| TO rt_lines.
-    APPEND `|---|---|---|---|---:|---:|---|---|---|` TO rt_lines.
-    LOOP AT mt_result INTO DATA(ls_r) WHERE status <> c_equal.
-      APPEND |\| { ls_r-status } \| `{ ls_r-devclass }` \| { ls_r-object } `{ ls_r-obj_name }` \| `{ ls_r-include }` \| |
+    APPEND `|---|---|---|---|---|---:|---:|---|---|---|` TO rt_lines.
+    LOOP AT mt_result INTO DATA(ls_r) WHERE status <> c_equal OR pkg_diff = abap_true.
+      APPEND |\| { ls_r-status } \| `{ ls_r-devclass }` \| |
+          && COND string( WHEN ls_r-devclass_rem IS INITIAL THEN `-` ELSE |`{ ls_r-devclass_rem }`| )
+          && | \| { ls_r-object } `{ ls_r-obj_name }` \| `{ ls_r-include }` \| |
           && |{ ls_r-lines_loc } \| { ls_r-lines_rem } \| |
           && |{ ls_r-unam_loc } { fmt_date( ls_r-udat_loc ) } \| { ls_r-unam_rem } { fmt_date( ls_r-udat_rem ) } \| |
           && |{ ls_r-message } \|| TO rt_lines.
     ENDLOOP.
-    IF lv_diff + lv_missing + lv_error = 0.
-      APPEND `| - | - | - | all includes equal | | | | | |` TO rt_lines.
+    IF lv_diff + lv_missing + lv_error = 0 AND mt_pkg_diff IS INITIAL.
+      APPEND `| - | - | - | - | all includes equal | | | | | |` TO rt_lines.
     ENDIF.
     APPEND `` TO rt_lines.
     APPEND `Line counts in the summary are after normalization.` TO rt_lines.
     APPEND `` TO rt_lines.
+
+    IF mt_pkg_diff IS NOT INITIAL.
+      APPEND `## Package assignment differences` TO rt_lines.
+      APPEND `` TO rt_lines.
+      APPEND |\| Object type \| Object \| Package { sy-sysid } \| Package { mv_remote_sid } \|| TO rt_lines.
+      APPEND `|---|---|---|---|` TO rt_lines.
+      LOOP AT mt_pkg_diff INTO DATA(ls_p).
+        APPEND |\| { ls_p-object } \| `{ ls_p-obj_name }` \| `{ ls_p-devclass }` \| |
+            && COND string( WHEN ls_p-state = 'N' THEN `no TADIR entry` ELSE |`{ ls_p-devclass_rem }`| )
+            && | \|| TO rt_lines.
+      ENDLOOP.
+      APPEND `` TO rt_lines.
+    ENDIF.
 
     APPEND `## Details` TO rt_lines.
     APPEND `` TO rt_lines.

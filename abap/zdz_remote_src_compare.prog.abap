@@ -59,6 +59,12 @@
 *&       store compiler optimizations"). A local include that is missing
 *&       in the target and contains only comments/blank lines gets the
 *&       status MISSING (EMPTY) instead of MISSING IN TARGET.
+*&  (A7) After the third B4D/B4Q run: an object without TADIR entry in
+*&       the target whose includes are all missing there is reported as
+*&       ONE row OBJECT MISSING (export: one section with the include
+*&       list; source only with P_XMSRC). If only comment lines differ,
+*&       the status is DIFFERENT (COMMENTS), e.g. the generation date in
+*&       table maintenance includes (not with P_COMM, then it is EQUAL).
 *&
 *& Testability: all access to the target system goes through the local
 *& interface LIF_TARGET (production: LCL_RFC_TARGET). ABAP Unit tests at
@@ -107,6 +113,7 @@ SELECTION-SCREEN BEGIN OF BLOCK b3 WITH FRAME TITLE TEXT-b03.
   PARAMETERS p_xsrv TYPE string LOWER CASE. " Export file on application server (.md)
   PARAMETERS p_ctx  TYPE i DEFAULT 3.       " Context lines around each change
   PARAMETERS p_xmax TYPE i DEFAULT 400.     " Max. diff lines per include (0 = no limit)
+  PARAMETERS p_xmsrc AS CHECKBOX DEFAULT ' '. " Export source of objects missing in target
 SELECTION-SCREEN END OF BLOCK b3.
 
 INITIALIZATION.
@@ -239,7 +246,9 @@ CLASS lcl_app DEFINITION FINAL FRIENDS ltc_compare ltc_loopback.
       c_missing TYPE char20 VALUE 'MISSING IN TARGET',
       c_error   TYPE char20 VALUE 'ERROR',
       c_empty   TYPE char20 VALUE 'MISSING (EMPTY)',
-      c_planned TYPE char20 VALUE 'PLANNED (DRY RUN)'.
+      c_planned TYPE char20 VALUE 'PLANNED (DRY RUN)',
+      c_obj_miss  TYPE char20 VALUE 'OBJECT MISSING',
+      c_diff_comm TYPE char20 VALUE 'DIFFERENT (COMMENTS)'.
 
     TYPES tt_tadir TYPE STANDARD TABLE OF tadir WITH EMPTY KEY.
 
@@ -276,7 +285,13 @@ CLASS lcl_app DEFINITION FINAL FRIENDS ltc_compare ltc_loopback.
       BEGIN OF ty_meth,
         incname TYPE progname,
         cpdname TYPE seocpdname,
-      END OF ty_meth.
+      END OF ty_meth,
+      BEGIN OF ty_pend,
+        include TYPE progname,
+        local   TYPE string_table,
+        remote  TYPE string_table,
+      END OF ty_pend,
+      tt_pend TYPE STANDARD TABLE OF ty_pend WITH EMPTY KEY.
 
     DATA mo_target      TYPE REF TO lif_target.
     DATA mt_result      TYPE tt_result.
@@ -297,6 +312,8 @@ CLASS lcl_app DEFINITION FINAL FRIENDS ltc_compare ltc_loopback.
     DATA mv_meth_rem_ok TYPE abap_bool.
     DATA mv_meth_off    TYPE abap_bool.
     DATA mv_meth_info   TYPE string.
+    DATA mv_buffer      TYPE abap_bool. " export of the current object is buffered
+    DATA mt_pending     TYPE tt_pend.
 
     METHODS get_includes
       IMPORTING is_tadir           TYPE tadir
@@ -317,6 +334,13 @@ CLASS lcl_app DEFINITION FINAL FRIENDS ltc_compare ltc_loopback.
     METHODS is_trivial
       IMPORTING it_source      TYPE string_table
       RETURNING VALUE(rv_flag) TYPE abap_bool.
+    METHODS strip_comments CHANGING ct_source TYPE string_table.
+    METHODS collapse_missing_object
+      IMPORTING is_tadir TYPE tadir
+                iv_first TYPE i.
+    METHODS add_export_object
+      IMPORTING is_result TYPE ty_result
+                it_rows   TYPE tt_result.
     METHODS read_remote
       IMPORTING iv_include TYPE progname
                 iv_object  TYPE trobjtype
@@ -407,8 +431,6 @@ CLASS lcl_app IMPLEMENTATION.
 
     compare_objects( lt_tadir ).
 
-    mv_incl_count = lines( mt_result ).
-
     IF mv_export = abap_true.
       write_export( ).
     ENDIF.
@@ -453,6 +475,12 @@ CLASS lcl_app IMPLEMENTATION.
         prepare_method_maps( CONV #( ls_tadir-obj_name ) ).
       ENDIF.
 
+      " Object without TADIR entry in the target: buffer the export until
+      " it is known whether the whole object is missing (A7)
+      DATA(lv_first) = lines( mt_result ) + 1.
+      CLEAR mt_pending.
+      mv_buffer = xsdbool( ls_pkg-state = 'N' ).
+
       LOOP AT get_includes( ls_tadir ) INTO DATA(lv_include).
         " Compare includes shared by several objects only once
         INSERT lv_include INTO TABLE mt_done.
@@ -460,6 +488,11 @@ CLASS lcl_app IMPLEMENTATION.
           compare_include( is_tadir = ls_tadir is_pkg = ls_pkg iv_include = lv_include ).
         ENDIF.
       ENDLOOP.
+
+      IF mv_buffer = abap_true.
+        collapse_missing_object( is_tadir = ls_tadir iv_first = lv_first ).
+        CLEAR: mv_buffer, mt_pending.
+      ENDIF.
     ENDLOOP.
   ENDMETHOD.
 
@@ -635,12 +668,120 @@ CLASS lcl_app IMPLEMENTATION.
     ENDLOOP.
   ENDMETHOD.
 
+  METHOD strip_comments.
+    " Remove full-line comments and the blank lines left behind
+    LOOP AT ct_source ASSIGNING FIELD-SYMBOL(<l>).
+      DATA(lv_trim) = condense( <l> ).
+      IF lv_trim IS INITIAL
+      OR ( strlen( <l> ) > 0 AND <l>(1) = '*' )
+      OR lv_trim(1) = '"'.
+        DELETE ct_source.
+      ENDIF.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD collapse_missing_object.
+    " Object without TADIR entry in the target (A7). If none of its
+    " includes exists there, report one row for the object instead of
+    " one row per include. Otherwise keep the include rows and write the
+    " buffered export sections.
+    DATA lt_rows TYPE tt_result.
+    DATA ls_obj  TYPE ty_result.
+
+    IF lines( mt_result ) < iv_first.
+      RETURN.
+    ENDIF.
+
+    LOOP AT mt_result INTO DATA(ls_r) FROM iv_first.
+      IF ls_r-status <> c_missing AND ls_r-status <> c_empty.
+        IF mv_export = abap_true.
+          LOOP AT mt_pending INTO DATA(ls_p).
+            READ TABLE mt_result INTO DATA(ls_x) WITH KEY include = ls_p-include.
+            IF sy-subrc = 0.
+              add_export( is_result = ls_x it_local = ls_p-local it_remote = ls_p-remote ).
+            ENDIF.
+          ENDLOOP.
+        ENDIF.
+        RETURN.
+      ENDIF.
+      APPEND ls_r TO lt_rows.
+    ENDLOOP.
+
+    DELETE mt_result FROM iv_first.
+
+    ls_obj = VALUE #( icon     = icon_yellow_light
+                      status   = c_obj_miss
+                      devclass = is_tadir-devclass
+                      pkg_diff = abap_true
+                      object   = is_tadir-object
+                      obj_name = is_tadir-obj_name
+                      include  = is_tadir-obj_name
+                      via      = lt_rows[ 1 ]-via ).
+    LOOP AT lt_rows INTO ls_r.
+      ls_obj-lines_loc = ls_obj-lines_loc + ls_r-lines_loc.
+      IF ls_r-udat_loc > ls_obj-udat_loc.
+        ls_obj-udat_loc = ls_r-udat_loc.
+        ls_obj-unam_loc = ls_r-unam_loc.
+      ENDIF.
+    ENDLOOP.
+    ls_obj-message = |No TADIR entry in { mv_remote_sid }; none of { lines( lt_rows ) } includes exists there|.
+    APPEND ls_obj TO mt_result.
+
+    IF mv_export = abap_true.
+      add_export_object( is_result = ls_obj it_rows = lt_rows ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD add_export_object.
+    mv_export_no = mv_export_no + 1.
+    APPEND |### { mv_export_no }. { is_result-object } `{ is_result-obj_name }` - { c_obj_miss }| TO mt_export.
+    APPEND `` TO mt_export.
+    APPEND |- Package `{ is_result-devclass }` in { sy-sysid }; no TADIR entry in { mv_remote_sid }, |
+        && |none of its { lines( it_rows ) } includes exists there| TO mt_export.
+    APPEND |- Last change in { sy-sysid }: { is_result-unam_loc } on { fmt_date( is_result-udat_loc ) }; |
+        && |{ is_result-lines_loc } lines in total (after normalization)| TO mt_export.
+    APPEND `` TO mt_export.
+    APPEND |\| Include \| Lines \| Changed \| Content \|| TO mt_export.
+    APPEND `|---|---:|---|---|` TO mt_export.
+    LOOP AT it_rows INTO DATA(ls_r).
+      APPEND |\| `{ ls_r-include }` \| { ls_r-lines_loc } \| { ls_r-unam_loc } { fmt_date( ls_r-udat_loc ) } \| |
+          && COND string( WHEN ls_r-status = c_empty THEN `comments only`
+                          WHEN ls_r-method IS NOT INITIAL THEN |method `{ ls_r-method }`|
+                          ELSE `code` ) && | \||
+          TO mt_export.
+    ENDLOOP.
+    APPEND `` TO mt_export.
+
+    IF p_xmsrc = abap_false.
+      APPEND |Source not included (option "Export source of missing objects" not set).| TO mt_export.
+      APPEND `` TO mt_export.
+      RETURN.
+    ENDIF.
+    LOOP AT mt_pending INTO DATA(ls_p).
+      APPEND |Source of `{ ls_p-include }` in { sy-sysid }| &&
+             COND string( WHEN p_xmax > 0 AND lines( ls_p-local ) > p_xmax
+                          THEN | (first { p_xmax } of { lines( ls_p-local ) } lines)| ) && `:` TO mt_export.
+      APPEND `` TO mt_export.
+      APPEND '````abap' TO mt_export.
+      LOOP AT ls_p-local INTO DATA(lv_line).
+        IF p_xmax > 0 AND sy-tabix > p_xmax.
+          EXIT.
+        ENDIF.
+        APPEND lv_line TO mt_export.
+      ENDLOOP.
+      APPEND '````' TO mt_export.
+      APPEND `` TO mt_export.
+    ENDLOOP.
+  ENDMETHOD.
+
   METHOD compare_include.
     DATA lt_local        TYPE string_table.
     DATA lt_remote       TYPE string_table.
     DATA ls_trdir_remote TYPE trdir.
     DATA lv_subrc        TYPE sysubrc.
     DATA lv_meth_missing TYPE abap_bool.
+    DATA lt_local_nc     TYPE string_table.
+    DATA lt_remote_nc    TYPE string_table.
 
     " Only includes that exist locally in an active version
     SELECT SINGLE unam, udat FROM trdir
@@ -649,6 +790,7 @@ CLASS lcl_app IMPLEMENTATION.
     IF sy-subrc <> 0.
       RETURN.
     ENDIF.
+    mv_incl_count = mv_incl_count + 1.
 
     APPEND INITIAL LINE TO mt_result ASSIGNING FIELD-SYMBOL(<r>).
     <r>-devclass = is_tadir-devclass.
@@ -730,7 +872,9 @@ CLASS lcl_app IMPLEMENTATION.
         ENDIF.
         <r>-icon   = icon_yellow_light.
         <r>-status = c_missing.
-        IF mv_export = abap_true.
+        IF mv_buffer = abap_true.
+          APPEND VALUE #( include = iv_include local = lt_local_raw ) TO mt_pending.
+        ELSEIF mv_export = abap_true.
           add_export( is_result = <r> it_local = lt_local_raw it_remote = VALUE #( ) ).
         ENDIF.
         RETURN.
@@ -754,7 +898,20 @@ CLASS lcl_app IMPLEMENTATION.
       <r>-icon       = icon_red_light.
       <r>-status     = c_diff.
       <r>-first_diff = first_difference( it_a = lt_local it_b = lt_remote ).
-      IF mv_export = abap_true.
+      " Only comment lines differ? (A7)
+      IF p_comm = abap_false.
+        lt_local_nc  = lt_local.
+        lt_remote_nc = lt_remote.
+        strip_comments( CHANGING ct_source = lt_local_nc ).
+        strip_comments( CHANGING ct_source = lt_remote_nc ).
+        IF lt_local_nc = lt_remote_nc.
+          <r>-icon   = icon_led_yellow.
+          <r>-status = c_diff_comm.
+        ENDIF.
+      ENDIF.
+      IF mv_buffer = abap_true.
+        APPEND VALUE #( include = iv_include local = lt_local_raw remote = lt_remote_raw ) TO mt_pending.
+      ELSEIF mv_export = abap_true.
         add_export( is_result = <r> it_local = lt_local_raw it_remote = lt_remote_raw ).
       ENDIF.
     ENDIF.
@@ -897,7 +1054,7 @@ CLASS lcl_app IMPLEMENTATION.
 
   METHOD on_link_click.
     READ TABLE mt_result INTO DATA(ls_r) INDEX row.
-    IF sy-subrc = 0 AND column = 'INCLUDE' AND p_dry = abap_false.
+    IF sy-subrc = 0 AND column = 'INCLUDE' AND p_dry = abap_false AND ls_r-status <> c_obj_miss.
       IF ls_r-via = 'RPY'.
         " RSVRSRS3 cannot read class/interface includes as REPS (A5)
         show_diff_popup( ls_r ).
@@ -1209,6 +1366,8 @@ CLASS lcl_app IMPLEMENTATION.
     DATA(lv_missing) = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_missing ) NEXT c = c + 1 ).
     DATA(lv_error)   = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_error )   NEXT c = c + 1 ).
     DATA(lv_empty)   = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_empty )   NEXT c = c + 1 ).
+    DATA(lv_comm)    = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_diff_comm ) NEXT c = c + 1 ).
+    DATA(lv_objmiss) = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_obj_miss ) NEXT c = c + 1 ).
 
     DATA(lv_packages) = REDUCE string( INIT s = `` FOR p IN s_devc[]
       NEXT s = s && COND string( WHEN s IS NOT INITIAL THEN `, ` )
@@ -1223,8 +1382,10 @@ CLASS lcl_app IMPLEMENTATION.
     APPEND |- Local system: { sy-sysid } client { sy-mandt }; target system: { mv_remote_sid } via RFC destination `{ p_dest }`| TO rt_lines.
     APPEND |- Packages: { lv_packages }; object types: { lv_types }| TO rt_lines.
     APPEND |- Objects: { mv_obj_used } of { mv_obj_total }; includes compared: { mv_incl_count }| TO rt_lines.
-    APPEND |- Result: { lv_equal } equal, { lv_diff } different, { lv_missing } missing in target, |
-        && |{ lv_empty } missing but only comments locally, { lv_error } errors| TO rt_lines.
+    APPEND |- Result (includes): { lv_equal } equal, { lv_diff } different, { lv_comm } different in comments only, |
+        && |{ lv_missing } missing in target, { lv_empty } missing but only comments locally, { lv_error } errors| TO rt_lines.
+    APPEND |- Objects missing in target as a whole (no TADIR entry, no include): { lv_objmiss } - one row each, |
+        && |their includes are not counted above| TO rt_lines.
     APPEND |- Status normalization: trailing blanks ignored { yes_no( p_trail ) }, blank lines ignored { yes_no( p_blank ) }, |
         && |case ignored { yes_no( p_case ) }, comments ignored { yes_no( p_comm ) }| TO rt_lines.
     APPEND |- Diffs show the RAW source. `-` = { mv_remote_sid } (target), `+` = { sy-sysid } (local); |
@@ -1256,7 +1417,7 @@ CLASS lcl_app IMPLEMENTATION.
           && |{ ls_r-unam_loc } { fmt_date( ls_r-udat_loc ) } \| { ls_r-unam_rem } { fmt_date( ls_r-udat_rem ) } \| |
           && |{ ls_r-message } \|| TO rt_lines.
     ENDLOOP.
-    IF lv_diff + lv_missing + lv_error = 0 AND mt_pkg_diff IS INITIAL.
+    IF lv_diff + lv_comm + lv_missing + lv_error + lv_objmiss = 0 AND mt_pkg_diff IS INITIAL.
       APPEND `| - | - | - | - | all includes equal | | | | | |` TO rt_lines.
     ENDIF.
     APPEND `` TO rt_lines.
@@ -1727,6 +1888,10 @@ CLASS ltc_compare DEFINITION FINAL FOR TESTING RISK LEVEL HARMLESS DURATION SHOR
     METHODS no_tadir_in_target           FOR TESTING.
     METHODS unified_diff_format          FOR TESTING.
     METHODS trivial_source               FOR TESTING.
+    METHODS object_missing_collapsed     FOR TESTING.
+    METHODS object_partly_missing        FOR TESTING.
+    METHODS comments_only_difference     FOR TESTING.
+    METHODS comments_ignored_is_equal    FOR TESTING.
 ENDCLASS.
 
 CLASS ltc_compare IMPLEMENTATION.
@@ -1741,6 +1906,7 @@ CLASS ltc_compare IMPLEMENTATION.
     p_equal = abap_true.
     p_ctx   = 3.
     p_xmax  = 400.
+    p_xmsrc = abap_false.
     CLEAR: p_xpc, p_xsrv, s_incl, s_incl[].
     mo_fake = NEW #( ).
     mo_fake->mv_devclass = '$TMP'.
@@ -1977,6 +2143,62 @@ CLASS ltc_compare IMPLEMENTATION.
       act = mo_app->is_trivial( VALUE #( ( `* comment` ) ( `` ) ( `   " also a comment` ) ) ) ).
   ENDMETHOD.
 
+  METHOD object_missing_collapsed.
+    " No TADIR entry and no include in the target -> one row, one section (A7)
+    DATA(ls_tadir) = tadir_entry( iv_object = 'PROG' iv_name = c_prog ).
+    CLEAR mo_fake->mv_devclass.
+    mo_app->mv_export = abap_true.
+    DATA(lt_res) = run_compare( ls_tadir ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( lt_res ) msg = 'One row for the object expected' ).
+    DATA(ls_r) = lt_res[ 1 ].
+    cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_obj_miss act = ls_r-status ).
+    cl_abap_unit_assert=>assert_true( act = ls_r-pkg_diff ).
+    cl_abap_unit_assert=>assert_char_cp( exp = '*none of 3 includes*' act = ls_r-message ).
+    cl_abap_unit_assert=>assert_equals( exp = 3 act = mo_app->mv_incl_count ).
+    DATA(lv_sections) = REDUCE i( INIT c = 0 FOR l IN mo_app->mt_export
+                                  WHERE ( table_line CP '###### *' ) NEXT c = c + 1 ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lv_sections msg = 'One export section for the object' ).
+    cl_abap_unit_assert=>assert_false( act = xsdbool( line_exists( mo_app->mt_export[ table_line = '````abap' ] ) )
+                                       msg = 'No source without P_XMSRC' ).
+  ENDMETHOD.
+
+  METHOD object_partly_missing.
+    " No TADIR entry, but includes exist in the target -> include rows stay
+    DATA(ls_tadir) = tadir_entry( iv_object = 'PROG' iv_name = c_prog ).
+    mirror_object( ls_tadir ).
+    DELETE TABLE mo_fake->mt_src WITH TABLE KEY include = c_i01.
+    CLEAR mo_fake->mv_devclass.
+    mo_app->mv_export = abap_true.
+    DATA(lt_res) = run_compare( ls_tadir ).
+    cl_abap_unit_assert=>assert_equals( exp = 3 act = lines( lt_res ) ).
+    cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_missing
+                                        act = result_of( it_result = lt_res iv_include = c_i01 )-status ).
+    DATA(lv_sections) = REDUCE i( INIT c = 0 FOR l IN mo_app->mt_export
+                                  WHERE ( table_line CP '###### *' ) NEXT c = c + 1 ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lv_sections msg = 'Buffered section for the missing include' ).
+  ENDMETHOD.
+
+  METHOD comments_only_difference.
+    DATA(ls_tadir) = tadir_entry( iv_object = 'PROG' iv_name = c_prog ).
+    mirror_object( ls_tadir ).
+    ASSIGN mo_fake->mt_src[ include = c_i01 ] TO FIELD-SYMBOL(<ls_src>).
+    cl_abap_unit_assert=>assert_subrc( exp = 0 ).
+    INSERT `*   generation date: 01.01.2020 at 00:00:00` INTO <ls_src>-source INDEX 2.
+    APPEND `  " trailing comment line` TO <ls_src>-source.
+    DATA(ls_r) = result_of( it_result = run_compare( ls_tadir ) iv_include = c_i01 ).
+    cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_diff_comm act = ls_r-status ).
+  ENDMETHOD.
+
+  METHOD comments_ignored_is_equal.
+    p_comm = abap_true.
+    DATA(ls_tadir) = tadir_entry( iv_object = 'PROG' iv_name = c_prog ).
+    mirror_object( ls_tadir ).
+    ASSIGN mo_fake->mt_src[ include = c_i01 ] TO FIELD-SYMBOL(<ls_src>).
+    INSERT `* other comment` INTO <ls_src>-source INDEX 2.
+    DATA(ls_r) = result_of( it_result = run_compare( ls_tadir ) iv_include = c_i01 ).
+    cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_equal act = ls_r-status ).
+  ENDMETHOD.
+
 ENDCLASS.
 
 CLASS ltc_loopback DEFINITION FINAL FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
@@ -2002,6 +2224,7 @@ CLASS ltc_loopback IMPLEMENTATION.
     p_equal = abap_true.
     p_ctx   = 3.
     p_xmax  = 400.
+    p_xmsrc = abap_false.
     CLEAR: p_xpc, p_xsrv, s_incl, s_incl[].
 
     DATA(lo_target) = NEW lcl_rfc_target( iv_dest = 'NONE' iv_allow_self = abap_true ).
@@ -2058,4 +2281,5 @@ START-OF-SELECTION.
 *   P_XSRV   Export file on server (.md)
 *   P_CTX    Context lines in diff
 *   P_XMAX   Max. diff lines per include
+*   P_XMSRC  Export source of missing obj.
 *----------------------------------------------------------------------*

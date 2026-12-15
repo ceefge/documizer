@@ -46,6 +46,19 @@
 *&       RPY_PROGRAM_READ before MISSING is reported. Column 'Read via'
 *&       shows the path (VRS = version management, RPY = RPY_PROGRAM_READ).
 *&       RPY_PROGRAM_READ checks S_DEVELOP display authorization.
+*&  (A6) FIX after the second B4D/B4Q run: method include names
+*&       (...CM001, CM00E, ...) are assigned per system via TMDIR
+*&       (METHODINDX, encoded base 36). The same method can be CM001 in
+*&       B4D and CM004 in B4Q. Method includes are therefore matched by
+*&       METHOD NAME: the target TMDIR is read via RFC_READ_TABLE and the
+*&       target include name is built from its METHODINDX. The encoding
+*&       is self-checked against CL_OO_CLASSNAME_SERVICE in the local
+*&       system; if it does not match, mapping is switched off.
+*&       Includes CS and CT are skipped (CL_OO_CLASSNAME_SERVICE: "CS =
+*&       complete source - currently not used", "CT = used internally to
+*&       store compiler optimizations"). A local include that is missing
+*&       in the target and contains only comments/blank lines gets the
+*&       status MISSING (EMPTY) instead of MISSING IN TARGET.
 *&
 *& Out of scope (version 1): objects that exist only in the target
 *& system; DDIC; screens; text elements; customizing.
@@ -143,6 +156,8 @@ CLASS lcl_app DEFINITION FINAL.
         udat_rem   TYPE trdir-udat,
         message    TYPE char255,
         via        TYPE c LENGTH 3, " VRS version management, RPY RPY_PROGRAM_READ
+        method     TYPE seocpdname,  " method name for method includes
+        include_rem TYPE progname,   " include name in the target if different
       END OF ty_result,
       tt_result TYPE STANDARD TABLE OF ty_result WITH EMPTY KEY.
 
@@ -151,6 +166,7 @@ CLASS lcl_app DEFINITION FINAL.
       c_diff    TYPE char20 VALUE 'DIFFERENT',
       c_missing TYPE char20 VALUE 'MISSING IN TARGET',
       c_error   TYPE char20 VALUE 'ERROR',
+      c_empty   TYPE char20 VALUE 'MISSING (EMPTY)',
       c_planned TYPE char20 VALUE 'PLANNED (DRY RUN)'.
 
     METHODS run.
@@ -179,7 +195,11 @@ CLASS lcl_app DEFINITION FINAL.
         devclass_rem TYPE devclass,
         state        TYPE c LENGTH 1, " F found, N no TADIR entry, U unknown
       END OF ty_pkg,
-      tt_pkg TYPE STANDARD TABLE OF ty_pkg WITH EMPTY KEY.
+      tt_pkg TYPE STANDARD TABLE OF ty_pkg WITH EMPTY KEY,
+      BEGIN OF ty_meth,
+        incname TYPE progname,
+        cpdname TYPE seocpdname,
+      END OF ty_meth.
 
     DATA mt_result      TYPE tt_result.
     DATA mt_done        TYPE HASHED TABLE OF progname WITH UNIQUE KEY table_line.
@@ -194,6 +214,11 @@ CLASS lcl_app DEFINITION FINAL.
     DATA mt_pkg_diff    TYPE tt_pkg.
     DATA mv_pkg_off     TYPE abap_bool.
     DATA mv_pkg_info    TYPE string.
+    DATA mt_meth_loc    TYPE HASHED TABLE OF ty_meth WITH UNIQUE KEY incname.
+    DATA mt_meth_rem    TYPE HASHED TABLE OF ty_meth WITH UNIQUE KEY cpdname.
+    DATA mv_meth_rem_ok TYPE abap_bool.
+    DATA mv_meth_off    TYPE abap_bool.
+    DATA mv_meth_info   TYPE string.
 
     METHODS check_destination RETURNING VALUE(rv_ok) TYPE abap_bool.
     METHODS get_includes
@@ -206,6 +231,15 @@ CLASS lcl_app DEFINITION FINAL.
     METHODS get_remote_package
       IMPORTING is_tadir      TYPE tadir
       RETURNING VALUE(rs_pkg) TYPE ty_pkg.
+    METHODS prepare_method_maps
+      IMPORTING iv_class TYPE seoclsname.
+    METHODS method_include_name
+      IMPORTING iv_class       TYPE seoclsname
+                iv_index       TYPE i
+      RETURNING VALUE(rv_incl) TYPE progname.
+    METHODS is_trivial
+      IMPORTING it_source      TYPE string_table
+      RETURNING VALUE(rv_flag) TYPE abap_bool.
     METHODS read_remote
       IMPORTING iv_include TYPE progname
                 iv_object  TYPE trobjtype
@@ -317,6 +351,12 @@ CLASS lcl_app IMPLEMENTATION.
         ENDIF.
       ENDIF.
 
+      " Method include mapping by method name (A6)
+      CLEAR: mt_meth_loc, mt_meth_rem, mv_meth_rem_ok.
+      IF ls_tadir-object = 'CLAS' AND p_dry = abap_false.
+        prepare_method_maps( CONV #( ls_tadir-obj_name ) ).
+      ENDIF.
+
       LOOP AT get_includes( ls_tadir ) INTO DATA(lv_include).
         " Compare includes shared by several objects only once
         INSERT lv_include INTO TABLE mt_done.
@@ -380,6 +420,10 @@ CLASS lcl_app IMPLEMENTATION.
         DATA(lv_class) = CONV seoclsname( is_tadir-obj_name ).
         APPEND cl_oo_classname_service=>get_classpool_name( lv_class ) TO rt_includes.
         LOOP AT cl_oo_classname_service=>get_all_class_includes( lv_class ) INTO DATA(lv_ci).
+          " CS and CT are internal includes, not compared (A6)
+          IF strlen( lv_ci ) = 32 AND ( lv_ci+30(2) = 'CS' OR lv_ci+30(2) = 'CT' ).
+            CONTINUE.
+          ENDIF.
           APPEND lv_ci TO rt_includes.
         ENDLOOP.
 
@@ -479,8 +523,133 @@ CLASS lcl_app IMPLEMENTATION.
     ENDCASE.
   ENDMETHOD.
 
+  METHOD method_include_name.
+    " TMDIR-METHODINDX encoded in base 36 (0-9, A-Z), 3 characters,
+    " e.g. 2 -> CM002, 14 -> CM00E, 40 -> CM014 (A6)
+    CONSTANTS lc_digits TYPE c LENGTH 36 VALUE '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ'.
+    DATA lv_root TYPE c LENGTH 30.
+    DATA lv_code TYPE c LENGTH 3.
+
+    lv_root = iv_class.
+    TRANSLATE lv_root USING ' ='.
+    DATA(lv_n) = iv_index.
+    DATA(lv_pos) = 2.
+    WHILE lv_pos >= 0.
+      DATA(lv_d) = lv_n MOD 36.
+      lv_code+lv_pos(1) = lc_digits+lv_d(1).
+      lv_n = lv_n DIV 36.
+      lv_pos = lv_pos - 1.
+    ENDWHILE.
+    rv_incl = |{ lv_root }CM{ lv_code }|.
+  ENDMETHOD.
+
+  METHOD prepare_method_maps.
+    " Local: include -> method. Target: method -> include (via TMDIR).
+    DATA lt_options TYPE STANDARD TABLE OF rfc_db_opt WITH EMPTY KEY.
+    DATA lt_fields  TYPE STANDARD TABLE OF rfc_db_fld WITH EMPTY KEY.
+    DATA lt_data    TYPE STANDARD TABLE OF tab512 WITH EMPTY KEY.
+    DATA lv_msg     TYPE char255.
+    DATA lv_indx    TYPE string.
+    DATA lv_name    TYPE string.
+
+    cl_oo_classname_service=>get_all_method_includes(
+      EXPORTING  clsname            = iv_class
+      RECEIVING  result             = DATA(lt_mwi)
+      EXCEPTIONS class_not_existing = 1
+                 OTHERS             = 2 ).
+    IF sy-subrc <> 0.
+      RETURN.
+    ENDIF.
+    LOOP AT lt_mwi INTO DATA(ls_mwi).
+      INSERT VALUE #( incname = ls_mwi-incname cpdname = ls_mwi-cpdkey-cpdname ) INTO TABLE mt_meth_loc.
+    ENDLOOP.
+
+    IF mv_meth_off = abap_true.
+      RETURN.
+    ENDIF.
+
+    " Self-check of the include name encoding against the local system
+    SELECT methodindx, methodname FROM tmdir
+      WHERE classname = @iv_class AND methodindx <> 0
+      INTO TABLE @DATA(lt_tmdir_loc).
+    LOOP AT lt_tmdir_loc INTO DATA(ls_tl).
+      READ TABLE mt_meth_loc WITH KEY incname = method_include_name( iv_class = iv_class
+                                                                     iv_index = CONV #( ls_tl-methodindx ) )
+           TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        mv_meth_off  = abap_true.
+        mv_meth_info = |Method mapping switched off: include name check failed for { iv_class }|.
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+
+    " Target TMDIR (no parentheses in the WHERE clause)
+    lt_options = VALUE #( ( text = |CLASSNAME = '{ iv_class }'| ) ).
+    lt_fields  = VALUE #( ( fieldname = 'METHODINDX' ) ( fieldname = 'METHODNAME' ) ).
+    CALL FUNCTION 'RFC_READ_TABLE' DESTINATION p_dest
+      EXPORTING
+        query_table           = 'TMDIR'
+        delimiter             = '|'
+      TABLES
+        options               = lt_options
+        fields                = lt_fields
+        data                  = lt_data
+      EXCEPTIONS
+        table_not_available   = 1
+        table_without_data    = 2
+        option_not_valid      = 3
+        field_not_valid       = 4
+        not_authorized        = 5
+        data_buffer_exceeded  = 6
+        system_failure        = 7 MESSAGE lv_msg
+        communication_failure = 8 MESSAGE lv_msg
+        OTHERS                = 9.
+    IF sy-subrc = 2.
+      mv_meth_rem_ok = abap_true. " class has no methods in the target
+      RETURN.
+    ELSEIF sy-subrc <> 0.
+      mv_meth_off  = abap_true.
+      mv_meth_info = |Method mapping switched off: RFC_READ_TABLE on TMDIR in { mv_remote_sid } failed |
+                  && |(rc { sy-subrc }{ COND string( WHEN lv_msg IS NOT INITIAL THEN |, { lv_msg }| ) })|.
+      RETURN.
+    ENDIF.
+
+    LOOP AT lt_data INTO DATA(ls_data).
+      SPLIT ls_data-wa AT '|' INTO lv_indx lv_name.
+      CONDENSE: lv_indx, lv_name.
+      IF lv_indx CO '0 ' OR lv_name IS INITIAL.
+        CONTINUE. " index 0 = class header entry
+      ENDIF.
+      INSERT VALUE #( cpdname = lv_name
+                      incname = method_include_name( iv_class = iv_class
+                                                     iv_index = CONV #( lv_indx ) ) )
+             INTO TABLE mt_meth_rem.
+    ENDLOOP.
+    mv_meth_rem_ok = abap_true.
+  ENDMETHOD.
+
+  METHOD is_trivial.
+    " Only blank lines and comments
+    rv_flag = abap_true.
+    LOOP AT it_source INTO DATA(lv_line).
+      DATA(lv_trim) = condense( lv_line ).
+      IF lv_trim IS INITIAL.
+        CONTINUE.
+      ENDIF.
+      IF ( strlen( lv_line ) > 0 AND lv_line(1) = '*' ) OR lv_trim(1) = '"'.
+        CONTINUE.
+      ENDIF.
+      rv_flag = abap_false.
+      RETURN.
+    ENDLOOP.
+  ENDMETHOD.
+
   METHOD compare_include.
-    DATA lt_local TYPE string_table.
+    DATA lt_local        TYPE string_table.
+    DATA lt_remote       TYPE string_table.
+    DATA ls_trdir_remote TYPE trdir.
+    DATA lv_subrc        TYPE sysubrc.
+    DATA lv_meth_missing TYPE abap_bool.
 
     " Only includes that exist locally in an active version
     SELECT SINGLE unam, udat FROM trdir
@@ -520,13 +689,37 @@ CLASS lcl_app IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    read_remote( EXPORTING iv_include = iv_include
-                           iv_object  = is_tadir-object
-                 IMPORTING et_source  = DATA(lt_remote)
-                           es_trdir   = DATA(ls_trdir_remote)
-                           ev_subrc   = DATA(lv_subrc)
-                           ev_message = <r>-message
-                           ev_via     = <r>-via ).
+    " Method includes: match by method name (A6)
+    DATA(lv_inc_rem) = iv_include.
+    READ TABLE mt_meth_loc INTO DATA(ls_ml) WITH TABLE KEY incname = iv_include.
+    IF sy-subrc = 0.
+      <r>-method = ls_ml-cpdname.
+      IF mv_meth_rem_ok = abap_true.
+        READ TABLE mt_meth_rem INTO DATA(ls_mr) WITH TABLE KEY cpdname = ls_ml-cpdname.
+        IF sy-subrc = 0.
+          lv_inc_rem = ls_mr-incname.
+        ELSE.
+          lv_meth_missing = abap_true.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+    IF lv_inc_rem <> iv_include.
+      <r>-include_rem = lv_inc_rem.
+    ENDIF.
+
+    IF lv_meth_missing = abap_true.
+      lv_subrc = 1.
+      <r>-via     = 'RPY'.
+      <r>-message = |Method { ls_ml-cpdname } not in { mv_remote_sid }|.
+    ELSE.
+      read_remote( EXPORTING iv_include = lv_inc_rem
+                             iv_object  = is_tadir-object
+                   IMPORTING et_source  = lt_remote
+                             es_trdir   = ls_trdir_remote
+                             ev_subrc   = lv_subrc
+                             ev_message = <r>-message
+                             ev_via     = <r>-via ).
+    ENDIF.
 
     IF <r>-pkg_diff = abap_true.
       DATA(lv_pkg_note) = COND string(
@@ -538,6 +731,12 @@ CLASS lcl_app IMPLEMENTATION.
     CASE lv_subrc.
       WHEN 0.
       WHEN 1.
+        IF is_trivial( lt_local_raw ) = abap_true.
+          " Only comments/blank lines locally - not a real difference (A6)
+          <r>-icon   = icon_led_inactive.
+          <r>-status = c_empty.
+          RETURN.
+        ENDIF.
         <r>-icon   = icon_yellow_light.
         <r>-status = c_missing.
         IF mv_export = abap_true.
@@ -759,6 +958,9 @@ CLASS lcl_app IMPLEMENTATION.
     IF mv_pkg_info IS NOT INITIAL.
       rv_text = |{ rv_text }. { mv_pkg_info }|.
     ENDIF.
+    IF mv_meth_info IS NOT INITIAL.
+      rv_text = |{ rv_text }. { mv_meth_info }|.
+    ENDIF.
     IF mv_export_info IS NOT INITIAL.
       rv_text = |{ rv_text }. { mv_export_info }|.
     ENDIF.
@@ -797,6 +999,8 @@ CLASS lcl_app IMPLEMENTATION.
     set_column_text( io_columns = lo_cols iv_column = 'UDAT_REM'   iv_text = |Changed on { mv_remote_sid }| ).
     set_column_text( io_columns = lo_cols iv_column = 'MESSAGE'    iv_text = 'Message' ).
     set_column_text( io_columns = lo_cols iv_column = 'VIA'        iv_text = 'Read via' ).
+    set_column_text( io_columns = lo_cols iv_column = 'METHOD'     iv_text = 'Method' ).
+    set_column_text( io_columns = lo_cols iv_column = 'INCLUDE_REM' iv_text = |Include { mv_remote_sid }| ).
 
     TRY.
         IF p_dry = abap_true.
@@ -808,6 +1012,7 @@ CLASS lcl_app IMPLEMENTATION.
           lo_cols->get_column( 'DEVCLASS_REM' )->set_visible( abap_false ).
           lo_cols->get_column( 'PKG_DIFF' )->set_visible( abap_false ).
           lo_cols->get_column( 'VIA' )->set_visible( abap_false ).
+          lo_cols->get_column( 'INCLUDE_REM' )->set_visible( abap_false ).
         ELSE.
           CAST cl_salv_column_table( lo_cols->get_column( 'PKG_DIFF' )
             )->set_cell_type( if_salv_c_cell_type=>checkbox ).
@@ -852,7 +1057,9 @@ CLASS lcl_app IMPLEMENTATION.
     DATA lt_txt   TYPE STANDARD TABLE OF ty_txt WITH EMPTY KEY.
 
     READ REPORT is_result-include INTO lt_local STATE 'A'.
-    read_remote( EXPORTING iv_include = is_result-include
+    DATA(lv_inc_rem) = COND progname( WHEN is_result-include_rem IS NOT INITIAL
+                                      THEN is_result-include_rem ELSE is_result-include ).
+    read_remote( EXPORTING iv_include = lv_inc_rem
                            iv_object  = is_result-object
                  IMPORTING et_source  = DATA(lt_remote)
                            ev_subrc   = DATA(lv_subrc)
@@ -867,7 +1074,7 @@ CLASS lcl_app IMPLEMENTATION.
 
     lt_txt = VALUE #( FOR lv_l IN unified_diff( it_old       = lt_remote
                                                  it_new       = lt_local
-                                                 iv_old_label = |{ mv_remote_sid }/{ is_result-include }|
+                                                 iv_old_label = |{ mv_remote_sid }/{ lv_inc_rem }|
                                                  iv_new_label = |{ sy-sysid }/{ is_result-include }| )
                       ( line = lv_l ) ).
     TRY.
@@ -920,11 +1127,17 @@ CLASS lcl_app IMPLEMENTATION.
                           THEN | (no TADIR entry in { mv_remote_sid })|
                         WHEN is_result-pkg_diff = abap_true
                           THEN | (in { mv_remote_sid }: `{ is_result-devclass_rem }`)| ) TO mt_export.
+    IF is_result-method IS NOT INITIAL.
+      APPEND |- Method: `{ is_result-method }`|
+          && COND string( WHEN is_result-include_rem IS NOT INITIAL
+                          THEN |; include in { mv_remote_sid }: `{ is_result-include_rem }`| ) TO mt_export.
+    ENDIF.
     APPEND |- { sy-sysid } (local): changed by { is_result-unam_loc } on { fmt_date( is_result-udat_loc ) }, |
         && |{ lines( it_local ) } lines; target read via { is_result-via }| TO mt_export.
 
     IF is_result-status = c_missing.
-      APPEND |- { mv_remote_sid } (target): include not found| TO mt_export.
+      APPEND |- { mv_remote_sid } (target): { COND string( WHEN is_result-message IS NOT INITIAL
+                                                         THEN is_result-message ELSE `include not found` ) }| TO mt_export.
       APPEND `` TO mt_export.
       APPEND |Local source in { sy-sysid }| &&
              COND string( WHEN p_xmax > 0 AND lines( it_local ) > p_xmax
@@ -946,7 +1159,9 @@ CLASS lcl_app IMPLEMENTATION.
       APPEND '````diff' TO mt_export.
       APPEND LINES OF unified_diff( it_old       = it_remote
                                     it_new       = it_local
-                                    iv_old_label = |{ mv_remote_sid }/{ is_result-include }|
+                                    iv_old_label = |{ mv_remote_sid }/{ COND progname( WHEN is_result-include_rem IS NOT INITIAL
+                                                                                   THEN is_result-include_rem
+                                                                                   ELSE is_result-include ) }|
                                     iv_new_label = |{ sy-sysid }/{ is_result-include }| ) TO mt_export.
       APPEND '````' TO mt_export.
     ENDIF.
@@ -1135,6 +1350,7 @@ CLASS lcl_app IMPLEMENTATION.
     DATA(lv_diff)    = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_diff )    NEXT c = c + 1 ).
     DATA(lv_missing) = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_missing ) NEXT c = c + 1 ).
     DATA(lv_error)   = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_error )   NEXT c = c + 1 ).
+    DATA(lv_empty)   = REDUCE i( INIT c = 0 FOR r IN mt_result WHERE ( status = c_empty )   NEXT c = c + 1 ).
 
     DATA(lv_packages) = REDUCE string( INIT s = `` FOR p IN s_devc[]
       NEXT s = s && COND string( WHEN s IS NOT INITIAL THEN `, ` )
@@ -1149,7 +1365,8 @@ CLASS lcl_app IMPLEMENTATION.
     APPEND |- Local system: { sy-sysid } client { sy-mandt }; target system: { mv_remote_sid } via RFC destination `{ p_dest }`| TO rt_lines.
     APPEND |- Packages: { lv_packages }; object types: { lv_types }| TO rt_lines.
     APPEND |- Objects: { mv_obj_used } of { mv_obj_total }; includes compared: { mv_incl_count }| TO rt_lines.
-    APPEND |- Result: { lv_equal } equal, { lv_diff } different, { lv_missing } missing in target, { lv_error } errors| TO rt_lines.
+    APPEND |- Result: { lv_equal } equal, { lv_diff } different, { lv_missing } missing in target, |
+        && |{ lv_empty } missing but only comments locally, { lv_error } errors| TO rt_lines.
     APPEND |- Status normalization: trailing blanks ignored { yes_no( p_trail ) }, blank lines ignored { yes_no( p_blank ) }, |
         && |case ignored { yes_no( p_case ) }, comments ignored { yes_no( p_comm ) }| TO rt_lines.
     APPEND |- Diffs show the RAW source. `-` = { mv_remote_sid } (target), `+` = { sy-sysid } (local); |
@@ -1159,6 +1376,9 @@ CLASS lcl_app IMPLEMENTATION.
     APPEND |- The target is read by include name, so a different package in the target does not cause MISSING| TO rt_lines.
     APPEND |- Read path: programs/function groups via version management (as RSVRSRS3), class/interface includes |
         && |via RPY_PROGRAM_READ; MISSING is only reported when both paths find nothing| TO rt_lines.
+    APPEND |- Class method includes are matched by method name via TMDIR (include numbers differ per system)|
+        && COND string( WHEN mv_meth_off = abap_true THEN | - { mv_meth_info }| ) TO rt_lines.
+    APPEND |- Class includes CS and CT are internal and not compared| TO rt_lines.
     APPEND |- Not covered: objects that exist only in the target, DDIC, screens, text elements, customizing| TO rt_lines.
     APPEND `` TO rt_lines.
 
@@ -1168,10 +1388,12 @@ CLASS lcl_app IMPLEMENTATION.
         && |Lines { sy-sysid } \| Lines { mv_remote_sid } \| |
         && |Changed { sy-sysid } \| Changed { mv_remote_sid } \| Message \|| TO rt_lines.
     APPEND `|---|---|---|---|---|---:|---:|---|---|---|` TO rt_lines.
-    LOOP AT mt_result INTO DATA(ls_r) WHERE status <> c_equal OR pkg_diff = abap_true.
+    LOOP AT mt_result INTO DATA(ls_r) WHERE ( status <> c_equal AND status <> c_empty ) OR pkg_diff = abap_true.
       APPEND |\| { ls_r-status } \| `{ ls_r-devclass }` \| |
           && COND string( WHEN ls_r-devclass_rem IS INITIAL THEN `-` ELSE |`{ ls_r-devclass_rem }`| )
-          && | \| { ls_r-object } `{ ls_r-obj_name }` \| `{ ls_r-include }` \| |
+          && | \| { ls_r-object } `{ ls_r-obj_name }` \| `{ ls_r-include }`|
+          && COND string( WHEN ls_r-include_rem IS NOT INITIAL THEN | (target `{ ls_r-include_rem }`)| )
+          && | \| |
           && |{ ls_r-lines_loc } \| { ls_r-lines_rem } \| |
           && |{ ls_r-unam_loc } { fmt_date( ls_r-udat_loc ) } \| { ls_r-unam_rem } { fmt_date( ls_r-udat_rem ) } \| |
           && |{ ls_r-message } \|| TO rt_lines.

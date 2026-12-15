@@ -60,6 +60,15 @@
 *&       in the target and contains only comments/blank lines gets the
 *&       status MISSING (EMPTY) instead of MISSING IN TARGET.
 *&
+*& Testability: all access to the target system goes through the local
+*& interface LIF_TARGET (production: LCL_RFC_TARGET). ABAP Unit tests at
+*& the end of the report use a fake target (LTC_COMPARE) and a real RFC
+*& loopback to the own system with destination NONE (LTC_LOOPBACK). They
+*& need the fixtures ZDZ_T_PROG, ZDZ_T_PROG_I01, ZDZ_T_PROG_EMPTY,
+*& ZCL_DZ_T_CLASS and ZIF_DZ_T_INTF (sources in abap/test of the repo).
+*& Run the tests in the development system only (e.g. S4H via ADT).
+*& Language level: keep to ABAP 7.57 (B4D), development is on 7.58.
+*&
 *& Out of scope (version 1): objects that exist only in the target
 *& system; DDIC; screens; text elements; customizing.
 *&---------------------------------------------------------------------*
@@ -133,9 +142,72 @@ AT SELECTION-SCREEN.
   ENDIF.
 
 *----------------------------------------------------------------------*
+* Target system access: RFC in production, fake in unit tests
+*----------------------------------------------------------------------*
+INTERFACE lif_target.
+  TYPES:
+    BEGIN OF ty_read,
+      source  TYPE string_table,
+      unam    TYPE trdir-unam,
+      udat    TYPE trdir-udat,
+      subrc   TYPE sysubrc, " 0 found, 1 not found, 2 system failure, 3 communication failure, 4 other
+      message TYPE char255,
+      via     TYPE char3,   " VRS version management, RPY RPY_PROGRAM_READ
+    END OF ty_read,
+    BEGIN OF ty_tadir_info,
+      subrc    TYPE sysubrc, " 0 found, 1 no TADIR entry, 4 read failed
+      devclass TYPE devclass,
+      message  TYPE string,
+    END OF ty_tadir_info,
+    BEGIN OF ty_tmdir,
+      methodindx TYPE i,
+      methodname TYPE seocpdname,
+    END OF ty_tmdir,
+    tt_tmdir TYPE STANDARD TABLE OF ty_tmdir WITH EMPTY KEY.
+
+  "! Check the connection; returns an error text or initial
+  METHODS connect RETURNING VALUE(rv_error) TYPE string.
+  METHODS sysid RETURNING VALUE(rv_sysid) TYPE syst_sysid.
+  METHODS read_include
+    IMPORTING iv_include     TYPE progname
+              iv_object      TYPE trobjtype
+    RETURNING VALUE(rs_read) TYPE ty_read.
+  METHODS read_tadir
+    IMPORTING iv_object      TYPE trobjtype
+              iv_obj_name    TYPE sobj_name
+    RETURNING VALUE(rs_info) TYPE ty_tadir_info.
+  METHODS read_tmdir
+    IMPORTING iv_class TYPE seoclsname
+    EXPORTING et_tmdir TYPE tt_tmdir
+              ev_error TYPE string.
+ENDINTERFACE.
+
+CLASS lcl_rfc_target DEFINITION FINAL.
+  PUBLIC SECTION.
+    INTERFACES lif_target.
+    "! iv_allow_self: only for the loopback unit test (destination NONE)
+    METHODS constructor
+      IMPORTING iv_dest       TYPE rfcdest
+                iv_allow_self TYPE abap_bool DEFAULT abap_false.
+  PRIVATE SECTION.
+    DATA mv_dest       TYPE rfcdest.
+    DATA mv_allow_self TYPE abap_bool.
+    DATA mv_sysid      TYPE syst_sysid.
+    METHODS read_vrs
+      IMPORTING iv_include     TYPE progname
+      RETURNING VALUE(rs_read) TYPE lif_target=>ty_read.
+    METHODS read_rpy
+      IMPORTING iv_include     TYPE progname
+      RETURNING VALUE(rs_read) TYPE lif_target=>ty_read.
+ENDCLASS.
+
+CLASS ltc_compare DEFINITION DEFERRED.
+CLASS ltc_loopback DEFINITION DEFERRED.
+
+*----------------------------------------------------------------------*
 * Application
 *----------------------------------------------------------------------*
-CLASS lcl_app DEFINITION FINAL.
+CLASS lcl_app DEFINITION FINAL FRIENDS ltc_compare ltc_loopback.
   PUBLIC SECTION.
     TYPES:
       BEGIN OF ty_result,
@@ -169,7 +241,12 @@ CLASS lcl_app DEFINITION FINAL.
       c_empty   TYPE char20 VALUE 'MISSING (EMPTY)',
       c_planned TYPE char20 VALUE 'PLANNED (DRY RUN)'.
 
+    TYPES tt_tadir TYPE STANDARD TABLE OF tadir WITH EMPTY KEY.
+
+    METHODS constructor IMPORTING io_target TYPE REF TO lif_target.
     METHODS run.
+    "! Core comparison without UI (also used by the unit tests)
+    METHODS compare_objects IMPORTING it_tadir TYPE tt_tadir.
 
   PRIVATE SECTION.
     TYPES tt_progname TYPE STANDARD TABLE OF progname WITH EMPTY KEY.
@@ -201,6 +278,7 @@ CLASS lcl_app DEFINITION FINAL.
         cpdname TYPE seocpdname,
       END OF ty_meth.
 
+    DATA mo_target      TYPE REF TO lif_target.
     DATA mt_result      TYPE tt_result.
     DATA mt_done        TYPE HASHED TABLE OF progname WITH UNIQUE KEY table_line.
     DATA mv_remote_sid  TYPE syst_sysid.
@@ -220,7 +298,6 @@ CLASS lcl_app DEFINITION FINAL.
     DATA mv_meth_off    TYPE abap_bool.
     DATA mv_meth_info   TYPE string.
 
-    METHODS check_destination RETURNING VALUE(rv_ok) TYPE abap_bool.
     METHODS get_includes
       IMPORTING is_tadir           TYPE tadir
       RETURNING VALUE(rt_includes) TYPE tt_progname.
@@ -248,18 +325,6 @@ CLASS lcl_app DEFINITION FINAL.
                 ev_subrc   TYPE sysubrc
                 ev_message TYPE char255
                 ev_via     TYPE char3.
-    METHODS read_remote_vrs
-      IMPORTING iv_include TYPE progname
-      EXPORTING et_source  TYPE string_table
-                es_trdir   TYPE trdir
-                ev_subrc   TYPE sysubrc
-                ev_message TYPE char255.
-    METHODS read_remote_rpy
-      IMPORTING iv_include TYPE progname
-      EXPORTING et_source  TYPE string_table
-                es_trdir   TYPE trdir
-                ev_subrc   TYPE sysubrc
-                ev_message TYPE char255.
     METHODS normalize CHANGING ct_source TYPE string_table.
     METHODS first_difference
       IMPORTING it_a          TYPE string_table
@@ -302,10 +367,19 @@ ENDCLASS.
 
 CLASS lcl_app IMPLEMENTATION.
 
+  METHOD constructor.
+    mo_target = io_target.
+  ENDMETHOD.
+
   METHOD run.
-    IF check_destination( ) = abap_false.
+    DATA lt_tadir TYPE tt_tadir.
+
+    DATA(lv_error) = mo_target->connect( ).
+    IF lv_error IS NOT INITIAL.
+      MESSAGE lv_error TYPE 'S' DISPLAY LIKE 'E'.
       RETURN.
     ENDIF.
+    mv_remote_sid = mo_target->sysid( ).
 
     mv_export = xsdbool( p_dry = abap_false
                          AND ( p_xpc IS NOT INITIAL OR p_xsrv IS NOT INITIAL ) ).
@@ -317,7 +391,7 @@ CLASS lcl_app IMPLEMENTATION.
         AND devclass IN @s_devc
         AND delflag  = @space
       ORDER BY devclass, object, obj_name
-      INTO TABLE @DATA(lt_tadir).
+      INTO TABLE @lt_tadir.
 
     mv_obj_total = lines( lt_tadir ).
     IF mv_obj_total = 0.
@@ -331,11 +405,33 @@ CLASS lcl_app IMPLEMENTATION.
     ENDIF.
     mv_obj_used = lines( lt_tadir ).
 
-    LOOP AT lt_tadir INTO DATA(ls_tadir).
+    compare_objects( lt_tadir ).
+
+    mv_incl_count = lines( mt_result ).
+
+    IF mv_export = abap_true.
+      write_export( ).
+    ENDIF.
+
+    IF p_equal = abap_false AND p_dry = abap_false.
+      " Rows with a package difference are always kept
+      DELETE mt_result WHERE status = c_equal AND pkg_diff = abap_false.
+    ENDIF.
+
+    MESSAGE summary_text( ) TYPE 'S'.
+    display( ).
+  ENDMETHOD.
+
+  METHOD compare_objects.
+    IF mv_remote_sid IS INITIAL.
+      mv_remote_sid = mo_target->sysid( ).
+    ENDIF.
+
+    LOOP AT it_tadir INTO DATA(ls_tadir).
       cl_progress_indicator=>progress_indicate(
         i_text               = |{ ls_tadir-object } { ls_tadir-obj_name }|
         i_processed          = sy-tabix
-        i_total              = mv_obj_used
+        i_total              = lines( it_tadir )
         i_output_immediately = abap_false ).
 
       " Package assignment in the target (not in a dry run)
@@ -365,46 +461,6 @@ CLASS lcl_app IMPLEMENTATION.
         ENDIF.
       ENDLOOP.
     ENDLOOP.
-
-    mv_incl_count = lines( mt_result ).
-
-    IF mv_export = abap_true.
-      write_export( ).
-    ENDIF.
-
-    IF p_equal = abap_false AND p_dry = abap_false.
-      " Rows with a package difference are always kept
-      DELETE mt_result WHERE status = c_equal AND pkg_diff = abap_false.
-    ENDIF.
-
-    MESSAGE summary_text( ) TYPE 'S'.
-    display( ).
-  ENDMETHOD.
-
-  METHOD check_destination.
-    DATA ls_info TYPE rfcsi.
-    DATA lv_msg  TYPE char255.
-
-    CALL FUNCTION 'RFC_SYSTEM_INFO' DESTINATION p_dest
-      IMPORTING
-        rfcsi_export          = ls_info
-      EXCEPTIONS
-        system_failure        = 1 MESSAGE lv_msg
-        communication_failure = 2 MESSAGE lv_msg
-        OTHERS                = 3.
-    IF sy-subrc <> 0.
-      MESSAGE |Destination { p_dest } not reachable: { lv_msg }| TYPE 'S' DISPLAY LIKE 'E'.
-      rv_ok = abap_false.
-      RETURN.
-    ENDIF.
-
-    mv_remote_sid = ls_info-rfcsysid.
-    IF mv_remote_sid = sy-sysid.
-      MESSAGE |Destination { p_dest } points to the local system { sy-sysid }| TYPE 'S' DISPLAY LIKE 'E'.
-      rv_ok = abap_false.
-      RETURN.
-    ENDIF.
-    rv_ok = abap_true.
   ENDMETHOD.
 
   METHOD get_includes.
@@ -467,15 +523,8 @@ CLASS lcl_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD get_remote_package.
-    " Reads TADIR-DEVCLASS of the object in the target system.
-    " No parentheses in the WHERE clause (blocked in some systems).
-    " If the read fails once (e.g. no authorization), the check is
-    " switched off for the rest of the run.
-    DATA lt_options TYPE STANDARD TABLE OF rfc_db_opt WITH EMPTY KEY.
-    DATA lt_fields  TYPE STANDARD TABLE OF rfc_db_fld WITH EMPTY KEY.
-    DATA lt_data    TYPE STANDARD TABLE OF tab512 WITH EMPTY KEY.
-    DATA lv_msg     TYPE char255.
-
+    " Package of the object in the target. If the read fails once (e.g.
+    " no authorization), the check is switched off for the rest of the run.
     rs_pkg = VALUE #( object   = is_tadir-object
                       obj_name = is_tadir-obj_name
                       devclass = is_tadir-devclass
@@ -484,42 +533,17 @@ CLASS lcl_app IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    lt_options = VALUE #( ( text = |PGMID = 'R3TR' AND OBJECT = '{ is_tadir-object }'| )
-                          ( text = |AND OBJ_NAME = '{ is_tadir-obj_name }'| ) ).
-    lt_fields  = VALUE #( ( fieldname = 'DEVCLASS' ) ).
-
-    CALL FUNCTION 'RFC_READ_TABLE' DESTINATION p_dest
-      EXPORTING
-        query_table           = 'TADIR'
-        rowcount              = 1
-      TABLES
-        options               = lt_options
-        fields                = lt_fields
-        data                  = lt_data
-      EXCEPTIONS
-        table_not_available   = 1
-        table_without_data    = 2
-        option_not_valid      = 3
-        field_not_valid       = 4
-        not_authorized        = 5
-        data_buffer_exceeded  = 6
-        system_failure        = 7 MESSAGE lv_msg
-        communication_failure = 8 MESSAGE lv_msg
-        OTHERS                = 9.
-    CASE sy-subrc.
+    DATA(ls_info) = mo_target->read_tadir( iv_object   = is_tadir-object
+                                           iv_obj_name = is_tadir-obj_name ).
+    CASE ls_info-subrc.
       WHEN 0.
-        IF lt_data IS INITIAL.
-          rs_pkg-state = 'N'.
-        ELSE.
-          rs_pkg-state        = 'F'.
-          rs_pkg-devclass_rem = condense( CONV string( lt_data[ 1 ]-wa ) ).
-        ENDIF.
-      WHEN 2.
+        rs_pkg-state        = 'F'.
+        rs_pkg-devclass_rem = ls_info-devclass.
+      WHEN 1.
         rs_pkg-state = 'N'.
       WHEN OTHERS.
         mv_pkg_off  = abap_true.
-        mv_pkg_info = |Package check in { mv_remote_sid } switched off: RFC_READ_TABLE on TADIR failed |
-                   && |(rc { sy-subrc }{ COND string( WHEN lv_msg IS NOT INITIAL THEN |, { lv_msg }| ) })|.
+        mv_pkg_info = |Package check in { mv_remote_sid } switched off: { ls_info-message }|.
     ENDCASE.
   ENDMETHOD.
 
@@ -545,12 +569,6 @@ CLASS lcl_app IMPLEMENTATION.
 
   METHOD prepare_method_maps.
     " Local: include -> method. Target: method -> include (via TMDIR).
-    DATA lt_options TYPE STANDARD TABLE OF rfc_db_opt WITH EMPTY KEY.
-    DATA lt_fields  TYPE STANDARD TABLE OF rfc_db_fld WITH EMPTY KEY.
-    DATA lt_data    TYPE STANDARD TABLE OF tab512 WITH EMPTY KEY.
-    DATA lv_msg     TYPE char255.
-    DATA lv_indx    TYPE string.
-    DATA lv_name    TYPE string.
 
     cl_oo_classname_service=>get_all_method_includes(
       EXPORTING  clsname            = iv_class
@@ -583,46 +601,19 @@ CLASS lcl_app IMPLEMENTATION.
       ENDIF.
     ENDLOOP.
 
-    " Target TMDIR (no parentheses in the WHERE clause)
-    lt_options = VALUE #( ( text = |CLASSNAME = '{ iv_class }'| ) ).
-    lt_fields  = VALUE #( ( fieldname = 'METHODINDX' ) ( fieldname = 'METHODNAME' ) ).
-    CALL FUNCTION 'RFC_READ_TABLE' DESTINATION p_dest
-      EXPORTING
-        query_table           = 'TMDIR'
-        delimiter             = '|'
-      TABLES
-        options               = lt_options
-        fields                = lt_fields
-        data                  = lt_data
-      EXCEPTIONS
-        table_not_available   = 1
-        table_without_data    = 2
-        option_not_valid      = 3
-        field_not_valid       = 4
-        not_authorized        = 5
-        data_buffer_exceeded  = 6
-        system_failure        = 7 MESSAGE lv_msg
-        communication_failure = 8 MESSAGE lv_msg
-        OTHERS                = 9.
-    IF sy-subrc = 2.
-      mv_meth_rem_ok = abap_true. " class has no methods in the target
-      RETURN.
-    ELSEIF sy-subrc <> 0.
+    " Target TMDIR
+    mo_target->read_tmdir( EXPORTING iv_class = iv_class
+                           IMPORTING et_tmdir = DATA(lt_tmdir)
+                                     ev_error = DATA(lv_error) ).
+    IF lv_error IS NOT INITIAL.
       mv_meth_off  = abap_true.
-      mv_meth_info = |Method mapping switched off: RFC_READ_TABLE on TMDIR in { mv_remote_sid } failed |
-                  && |(rc { sy-subrc }{ COND string( WHEN lv_msg IS NOT INITIAL THEN |, { lv_msg }| ) })|.
+      mv_meth_info = |Method mapping switched off: { lv_error }|.
       RETURN.
     ENDIF.
-
-    LOOP AT lt_data INTO DATA(ls_data).
-      SPLIT ls_data-wa AT '|' INTO lv_indx lv_name.
-      CONDENSE: lv_indx, lv_name.
-      IF lv_indx CO '0 ' OR lv_name IS INITIAL.
-        CONTINUE. " index 0 = class header entry
-      ENDIF.
-      INSERT VALUE #( cpdname = lv_name
+    LOOP AT lt_tmdir INTO DATA(ls_tm) WHERE methodindx <> 0 AND methodname IS NOT INITIAL.
+      INSERT VALUE #( cpdname = ls_tm-methodname
                       incname = method_include_name( iv_class = iv_class
-                                                     iv_index = CONV #( lv_indx ) ) )
+                                                     iv_index = ls_tm-methodindx ) )
              INTO TABLE mt_meth_rem.
     ENDLOOP.
     mv_meth_rem_ok = abap_true.
@@ -770,147 +761,14 @@ CLASS lcl_app IMPLEMENTATION.
   ENDMETHOD.
 
   METHOD read_remote.
-    " Class and interface includes cannot be read via version management
-    " with object type REPS (A5) - read them with RPY_PROGRAM_READ.
-    " Programs and function groups: version management first (same path
-    " as RSVRSRS3); a NO_VERSION is double-checked with RPY_PROGRAM_READ.
     " The target is read by include name only - its package is not used.
-    CLEAR: et_source, es_trdir, ev_subrc, ev_message, ev_via.
-
-    IF iv_object = 'CLAS' OR iv_object = 'INTF'.
-      ev_via = 'RPY'.
-      read_remote_rpy( EXPORTING iv_include = iv_include
-                       IMPORTING et_source  = et_source
-                                 es_trdir   = es_trdir
-                                 ev_subrc   = ev_subrc
-                                 ev_message = ev_message ).
-      RETURN.
-    ENDIF.
-
-    ev_via = 'VRS'.
-    read_remote_vrs( EXPORTING iv_include = iv_include
-                     IMPORTING et_source  = et_source
-                               es_trdir   = es_trdir
-                               ev_subrc   = ev_subrc
-                               ev_message = ev_message ).
-    IF ev_subrc = 1.
-      ev_via = 'RPY'.
-      read_remote_rpy( EXPORTING iv_include = iv_include
-                       IMPORTING et_source  = et_source
-                                 es_trdir   = es_trdir
-                                 ev_subrc   = ev_subrc
-                                 ev_message = ev_message ).
-    ENDIF.
-  ENDMETHOD.
-
-  METHOD read_remote_vrs.
-    " (A1) VERIFIED in S4H (release 758), 14.12.2026:
-    "      RSVRSRS3 -> include RSVCRSST, FORM GET_VERSIONS calls
-    "      SVRS_GET_REPS_FROM_OBJECT *locally* and passes the destination
-    "      as importing parameter DESTINATION (there is no
-    "      CALL FUNCTION ... DESTINATION in RSVRSRS3). For OBJECT_TYPE
-    "      'REPS' that module delegates to SVRS_GET_VERSION_REPS_40, which
-    "      reads remotely via CALL FUNCTION ... DESTINATION.
-    "      We call SVRS_GET_VERSION_REPS_40 directly: same path, but the
-    "      exceptions SYSTEM_FAILURE / COMMUNICATION_FAILURE stay separate.
-    "      The wrapper maps them to NO_VERSION, so a connection error
-    "      would look like "missing in target".
-    " (A2) VERIFIED: include RSVCVDCT, NULL_VERSNO = '00000';
-    "      SVRS_GET_VERSION_LOCAL reads the active version from the
-    "      repository for NULL_VERSNO/ACTI_VERSNO. '99999' (MODI_VERSNO)
-    "      would be the inactive version.
-    DATA lt_repos TYPE STANDARD TABLE OF abaptxt255.
-    DATA lt_trdir TYPE STANDARD TABLE OF trdir.
-
-    CLEAR: et_source, es_trdir, ev_message.
-
-    CALL FUNCTION 'SVRS_GET_VERSION_REPS_40'
-      EXPORTING
-        destination           = p_dest
-        object_name           = CONV vrsd-objname( iv_include )
-        versno                = '00000'
-      TABLES
-        repos_tab             = lt_repos
-        trdir_tab             = lt_trdir
-      EXCEPTIONS
-        no_version            = 1
-        system_failure        = 2
-        communication_failure = 3
-        OTHERS                = 4.
-    ev_subrc = sy-subrc.
-
-    " The module raises the RFC exceptions without a message, so sy-msg*
-    " may still hold an older message. Use fixed texts instead.
-    CASE ev_subrc.
-      WHEN 2.
-        ev_message = |System failure in { p_dest } while reading { iv_include }|.
-      WHEN 3.
-        ev_message = |Communication failure with { p_dest } while reading { iv_include }|.
-      WHEN 4.
-        ev_message = |Unexpected error while reading { iv_include }|.
-    ENDCASE.
-
-    IF ev_subrc = 0 AND lt_repos IS INITIAL AND lt_trdir IS INITIAL.
-      ev_subrc = 1. " empty result = does not exist in target
-    ENDIF.
-    IF ev_subrc <> 0.
-      RETURN.
-    ENDIF.
-
-    et_source = VALUE #( FOR ls_line IN lt_repos ( CONV string( ls_line-line ) ) ).
-    es_trdir  = VALUE #( lt_trdir[ 1 ] OPTIONAL ).
-  ENDMETHOD.
-
-  METHOD read_remote_rpy.
-    " (A5) RPY_PROGRAM_READ in the target: READ REPORT of the include
-    "      (active version for a user without inactive versions, i.e. the
-    "      RFC user in Q/P). WITH_LOWERCASE = 'X' keeps the original case.
-    "      NOT_FOUND = no TRDIR entry in the target.
-    DATA lt_src  TYPE STANDARD TABLE OF abaptxt255.
-    DATA ls_info TYPE rpy_prog.
-    DATA lv_msg  TYPE char255.
-
-    CLEAR: et_source, es_trdir, ev_message.
-
-    CALL FUNCTION 'RPY_PROGRAM_READ' DESTINATION p_dest
-      EXPORTING
-        program_name          = CONV rpy_prog-progname( iv_include )
-        with_includelist      = space
-        only_source           = abap_true
-        with_lowercase        = abap_true
-      IMPORTING
-        prog_inf              = ls_info
-      TABLES
-        source_extended       = lt_src
-      EXCEPTIONS
-        cancelled             = 1
-        not_found             = 2
-        permission_error      = 3
-        system_failure        = 4 MESSAGE lv_msg
-        communication_failure = 5 MESSAGE lv_msg
-        OTHERS                = 6.
-    CASE sy-subrc.
-      WHEN 0.
-        ev_subrc = 0.
-      WHEN 2.
-        ev_subrc = 1.
-        RETURN.
-      WHEN 3.
-        ev_subrc   = 4.
-        ev_message = |No display authorization (S_DEVELOP) for { iv_include } in { mv_remote_sid }|.
-        RETURN.
-      WHEN 4 OR 5.
-        ev_subrc   = sy-subrc - 2. " 2 system failure, 3 communication failure
-        ev_message = |RFC error reading { iv_include } from { p_dest }: { lv_msg }|.
-        RETURN.
-      WHEN OTHERS.
-        ev_subrc   = 4.
-        ev_message = |RPY_PROGRAM_READ failed for { iv_include } (rc { sy-subrc })|.
-        RETURN.
-    ENDCASE.
-
-    et_source = VALUE #( FOR ls_line IN lt_src ( CONV string( ls_line-line ) ) ).
-    es_trdir  = VALUE #( name = iv_include unam = ls_info-mod_user udat = ls_info-mod_date ).
+    DATA(ls_read) = mo_target->read_include( iv_include = iv_include
+                                             iv_object  = iv_object ).
+    et_source  = ls_read-source.
+    es_trdir   = VALUE #( name = iv_include unam = ls_read-unam udat = ls_read-udat ).
+    ev_subrc   = ls_read-subrc.
+    ev_message = ls_read-message.
+    ev_via     = ls_read-via.
   ENDMETHOD.
 
   METHOD normalize.
@@ -1493,8 +1351,689 @@ CLASS lcl_app IMPLEMENTATION.
 
 ENDCLASS.
 
+*----------------------------------------------------------------------*
+* RFC target (production)
+*----------------------------------------------------------------------*
+CLASS lcl_rfc_target IMPLEMENTATION.
+
+  METHOD constructor.
+    mv_dest       = iv_dest.
+    mv_allow_self = iv_allow_self.
+  ENDMETHOD.
+
+  METHOD lif_target~connect.
+    DATA ls_info TYPE rfcsi.
+    DATA lv_msg  TYPE char255.
+
+    CALL FUNCTION 'RFC_SYSTEM_INFO' DESTINATION mv_dest
+      IMPORTING
+        rfcsi_export          = ls_info
+      EXCEPTIONS
+        system_failure        = 1 MESSAGE lv_msg
+        communication_failure = 2 MESSAGE lv_msg
+        OTHERS                = 3.
+    IF sy-subrc <> 0.
+      rv_error = |Destination { mv_dest } not reachable: { lv_msg }|.
+      RETURN.
+    ENDIF.
+
+    mv_sysid = ls_info-rfcsysid.
+    IF mv_sysid = sy-sysid AND mv_allow_self = abap_false.
+      rv_error = |Destination { mv_dest } points to the local system { sy-sysid }|.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD lif_target~sysid.
+    rv_sysid = mv_sysid.
+  ENDMETHOD.
+
+  METHOD lif_target~read_include.
+    " Class and interface includes cannot be read via version management
+    " with object type REPS (A5) - read them with RPY_PROGRAM_READ.
+    " Programs and function groups: version management first (same path
+    " as RSVRSRS3); a NO_VERSION is double-checked with RPY_PROGRAM_READ.
+    IF iv_object = 'CLAS' OR iv_object = 'INTF'.
+      rs_read = read_rpy( iv_include ).
+      RETURN.
+    ENDIF.
+    rs_read = read_vrs( iv_include ).
+    IF rs_read-subrc = 1.
+      rs_read = read_rpy( iv_include ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD lif_target~read_tadir.
+    " No parentheses in the WHERE clause (blocked in some systems)
+    DATA lt_options TYPE STANDARD TABLE OF rfc_db_opt WITH EMPTY KEY.
+    DATA lt_fields  TYPE STANDARD TABLE OF rfc_db_fld WITH EMPTY KEY.
+    DATA lt_data    TYPE STANDARD TABLE OF tab512 WITH EMPTY KEY.
+    DATA lv_msg     TYPE char255.
+
+    lt_options = VALUE #( ( text = |PGMID = 'R3TR' AND OBJECT = '{ iv_object }'| )
+                          ( text = |AND OBJ_NAME = '{ iv_obj_name }'| ) ).
+    lt_fields  = VALUE #( ( fieldname = 'DEVCLASS' ) ).
+
+    CALL FUNCTION 'RFC_READ_TABLE' DESTINATION mv_dest
+      EXPORTING
+        query_table           = 'TADIR'
+        rowcount              = 1
+      TABLES
+        options               = lt_options
+        fields                = lt_fields
+        data                  = lt_data
+      EXCEPTIONS
+        table_not_available   = 1
+        table_without_data    = 2
+        option_not_valid      = 3
+        field_not_valid       = 4
+        not_authorized        = 5
+        data_buffer_exceeded  = 6
+        system_failure        = 7 MESSAGE lv_msg
+        communication_failure = 8 MESSAGE lv_msg
+        OTHERS                = 9.
+    CASE sy-subrc.
+      WHEN 0.
+        IF lt_data IS INITIAL.
+          rs_info-subrc = 1.
+        ELSE.
+          rs_info-devclass = condense( CONV string( lt_data[ 1 ]-wa ) ).
+        ENDIF.
+      WHEN 2.
+        rs_info-subrc = 1.
+      WHEN OTHERS.
+        rs_info-subrc   = 4.
+        rs_info-message = |RFC_READ_TABLE on TADIR failed |
+                       && |(rc { sy-subrc }{ COND string( WHEN lv_msg IS NOT INITIAL THEN |, { lv_msg }| ) })|.
+    ENDCASE.
+  ENDMETHOD.
+
+  METHOD lif_target~read_tmdir.
+    " No parentheses in the WHERE clause (blocked in some systems)
+    DATA lt_options TYPE STANDARD TABLE OF rfc_db_opt WITH EMPTY KEY.
+    DATA lt_fields  TYPE STANDARD TABLE OF rfc_db_fld WITH EMPTY KEY.
+    DATA lt_data    TYPE STANDARD TABLE OF tab512 WITH EMPTY KEY.
+    DATA lv_msg     TYPE char255.
+    DATA lv_indx    TYPE string.
+    DATA lv_name    TYPE string.
+
+    CLEAR: et_tmdir, ev_error.
+    lt_options = VALUE #( ( text = |CLASSNAME = '{ iv_class }'| ) ).
+    lt_fields  = VALUE #( ( fieldname = 'METHODINDX' ) ( fieldname = 'METHODNAME' ) ).
+    CALL FUNCTION 'RFC_READ_TABLE' DESTINATION mv_dest
+      EXPORTING
+        query_table           = 'TMDIR'
+        delimiter             = '|'
+      TABLES
+        options               = lt_options
+        fields                = lt_fields
+        data                  = lt_data
+      EXCEPTIONS
+        table_not_available   = 1
+        table_without_data    = 2
+        option_not_valid      = 3
+        field_not_valid       = 4
+        not_authorized        = 5
+        data_buffer_exceeded  = 6
+        system_failure        = 7 MESSAGE lv_msg
+        communication_failure = 8 MESSAGE lv_msg
+        OTHERS                = 9.
+    IF sy-subrc = 2.
+      RETURN. " class has no methods in the target
+    ELSEIF sy-subrc <> 0.
+      ev_error = |RFC_READ_TABLE on TMDIR in { mv_sysid } failed |
+              && |(rc { sy-subrc }{ COND string( WHEN lv_msg IS NOT INITIAL THEN |, { lv_msg }| ) })|.
+      RETURN.
+    ENDIF.
+
+    LOOP AT lt_data INTO DATA(ls_data).
+      SPLIT ls_data-wa AT '|' INTO lv_indx lv_name.
+      CONDENSE: lv_indx, lv_name.
+      IF lv_indx CN '0123456789' OR lv_indx IS INITIAL.
+        CONTINUE.
+      ENDIF.
+      APPEND VALUE #( methodindx = CONV #( lv_indx ) methodname = lv_name ) TO et_tmdir.
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD read_vrs.
+    " (A1) VERIFIED in S4H (release 758), 14.12.2026:
+    "      RSVRSRS3 -> include RSVCRSST, FORM GET_VERSIONS calls
+    "      SVRS_GET_REPS_FROM_OBJECT *locally* and passes the destination
+    "      as importing parameter DESTINATION (there is no
+    "      CALL FUNCTION ... DESTINATION in RSVRSRS3). For OBJECT_TYPE
+    "      'REPS' that module delegates to SVRS_GET_VERSION_REPS_40, which
+    "      reads remotely via CALL FUNCTION ... DESTINATION.
+    "      We call SVRS_GET_VERSION_REPS_40 directly: same path, but the
+    "      exceptions SYSTEM_FAILURE / COMMUNICATION_FAILURE stay separate.
+    "      The wrapper maps them to NO_VERSION, so a connection error
+    "      would look like "missing in target".
+    " (A2) VERIFIED: include RSVCVDCT, NULL_VERSNO = '00000';
+    "      SVRS_GET_VERSION_LOCAL reads the active version from the
+    "      repository for NULL_VERSNO/ACTI_VERSNO. '99999' (MODI_VERSNO)
+    "      would be the inactive version.
+    DATA lt_repos TYPE STANDARD TABLE OF abaptxt255.
+    DATA lt_trdir TYPE STANDARD TABLE OF trdir.
+
+    rs_read-via = 'VRS'.
+
+    CALL FUNCTION 'SVRS_GET_VERSION_REPS_40'
+      EXPORTING
+        destination           = mv_dest
+        object_name           = CONV vrsd-objname( iv_include )
+        versno                = '00000'
+      TABLES
+        repos_tab             = lt_repos
+        trdir_tab             = lt_trdir
+      EXCEPTIONS
+        no_version            = 1
+        system_failure        = 2
+        communication_failure = 3
+        OTHERS                = 4.
+    rs_read-subrc = sy-subrc.
+
+    " The module raises the RFC exceptions without a message, so sy-msg*
+    " may still hold an older message. Use fixed texts instead.
+    CASE rs_read-subrc.
+      WHEN 2.
+        rs_read-message = |System failure in { mv_dest } while reading { iv_include }|.
+      WHEN 3.
+        rs_read-message = |Communication failure with { mv_dest } while reading { iv_include }|.
+      WHEN 4.
+        rs_read-message = |Unexpected error while reading { iv_include }|.
+    ENDCASE.
+
+    IF rs_read-subrc = 0 AND lt_repos IS INITIAL AND lt_trdir IS INITIAL.
+      rs_read-subrc = 1. " empty result = does not exist in target
+    ENDIF.
+    IF rs_read-subrc <> 0.
+      RETURN.
+    ENDIF.
+
+    rs_read-source = VALUE #( FOR ls_line IN lt_repos ( CONV string( ls_line-line ) ) ).
+    DATA(ls_trdir) = VALUE trdir( lt_trdir[ 1 ] OPTIONAL ).
+    rs_read-unam = ls_trdir-unam.
+    rs_read-udat = ls_trdir-udat.
+  ENDMETHOD.
+
+  METHOD read_rpy.
+    " (A5) RPY_PROGRAM_READ in the target: READ REPORT of the include
+    "      (active version for a user without inactive versions, i.e. the
+    "      RFC user in Q/P). WITH_LOWERCASE = 'X' keeps the original case.
+    "      NOT_FOUND = no TRDIR entry in the target.
+    DATA lt_src  TYPE STANDARD TABLE OF abaptxt255.
+    DATA ls_info TYPE rpy_prog.
+    DATA lv_msg  TYPE char255.
+
+    rs_read-via = 'RPY'.
+
+    CALL FUNCTION 'RPY_PROGRAM_READ' DESTINATION mv_dest
+      EXPORTING
+        program_name          = iv_include
+        with_includelist      = space
+        only_source           = abap_true
+        with_lowercase        = abap_true
+      IMPORTING
+        prog_inf              = ls_info
+      TABLES
+        source_extended       = lt_src
+      EXCEPTIONS
+        cancelled             = 1
+        not_found             = 2
+        permission_error      = 3
+        system_failure        = 4 MESSAGE lv_msg
+        communication_failure = 5 MESSAGE lv_msg
+        OTHERS                = 6.
+    CASE sy-subrc.
+      WHEN 0.
+        rs_read-subrc = 0.
+      WHEN 2.
+        rs_read-subrc = 1.
+        RETURN.
+      WHEN 3.
+        rs_read-subrc   = 4.
+        rs_read-message = |No display authorization (S_DEVELOP) for { iv_include } in { mv_sysid }|.
+        RETURN.
+      WHEN 4 OR 5.
+        rs_read-subrc   = sy-subrc - 2. " 2 system failure, 3 communication failure
+        rs_read-message = |RFC error reading { iv_include } from { mv_dest }: { lv_msg }|.
+        RETURN.
+      WHEN OTHERS.
+        rs_read-subrc   = 4.
+        rs_read-message = |RPY_PROGRAM_READ failed for { iv_include } (rc { sy-subrc })|.
+        RETURN.
+    ENDCASE.
+
+    rs_read-source = VALUE #( FOR ls_line IN lt_src ( CONV string( ls_line-line ) ) ).
+    rs_read-unam   = ls_info-mod_user.
+    rs_read-udat   = ls_info-mod_date.
+  ENDMETHOD.
+
+ENDCLASS.
+
+*----------------------------------------------------------------------*
+* Unit tests - run in the development system only (e.g. S4H via ADT).
+* Fixtures in $TMP: ZDZ_T_PROG (+ ZDZ_T_PROG_I01, ZDZ_T_PROG_EMPTY),
+* ZCL_DZ_T_CLASS, ZIF_DZ_T_INTF - sources in abap/test of the repo.
+*----------------------------------------------------------------------*
+CLASS lcl_fake_target DEFINITION FINAL FOR TESTING.
+  PUBLIC SECTION.
+    INTERFACES lif_target.
+    TYPES:
+      BEGIN OF ty_src,
+        include TYPE progname,
+        source  TYPE string_table,
+      END OF ty_src.
+    DATA mt_src         TYPE HASHED TABLE OF ty_src WITH UNIQUE KEY include.
+    DATA mt_error       TYPE HASHED TABLE OF progname WITH UNIQUE KEY table_line.
+    DATA mt_tmdir       TYPE lif_target=>tt_tmdir.
+    DATA mv_tmdir_error TYPE string.
+    DATA mv_devclass    TYPE devclass.  " initial = no TADIR entry in the target
+    DATA mv_tadir_error TYPE abap_bool.
+    METHODS add_source
+      IMPORTING iv_include TYPE progname
+                it_source  TYPE string_table.
+ENDCLASS.
+
+CLASS lcl_fake_target IMPLEMENTATION.
+
+  METHOD lif_target~connect.
+    CLEAR rv_error.
+  ENDMETHOD.
+
+  METHOD lif_target~sysid.
+    rv_sysid = 'TGT'.
+  ENDMETHOD.
+
+  METHOD lif_target~read_include.
+    rs_read-via = 'FAK'.
+    IF line_exists( mt_error[ table_line = iv_include ] ).
+      rs_read-subrc   = 3.
+      rs_read-message = |Communication failure (fake) for { iv_include }|.
+      RETURN.
+    ENDIF.
+    READ TABLE mt_src INTO DATA(ls_src) WITH TABLE KEY include = iv_include.
+    IF sy-subrc <> 0.
+      rs_read-subrc = 1.
+      RETURN.
+    ENDIF.
+    rs_read-source = ls_src-source.
+    rs_read-unam   = 'FAKE'.
+    rs_read-udat   = sy-datum.
+  ENDMETHOD.
+
+  METHOD lif_target~read_tadir.
+    IF mv_tadir_error = abap_true.
+      rs_info-subrc   = 4.
+      rs_info-message = `TADIR read failed (fake)`.
+    ELSEIF mv_devclass IS INITIAL.
+      rs_info-subrc = 1.
+    ELSE.
+      rs_info-devclass = mv_devclass.
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD lif_target~read_tmdir.
+    et_tmdir = mt_tmdir.
+    ev_error = mv_tmdir_error.
+  ENDMETHOD.
+
+  METHOD add_source.
+    INSERT VALUE #( include = iv_include source = it_source ) INTO TABLE mt_src.
+  ENDMETHOD.
+
+ENDCLASS.
+
+CLASS ltc_compare DEFINITION FINAL FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    CONSTANTS:
+      c_class TYPE seoclsname VALUE 'ZCL_DZ_T_CLASS',
+      c_prog  TYPE progname   VALUE 'ZDZ_T_PROG',
+      c_i01   TYPE progname   VALUE 'ZDZ_T_PROG_I01',
+      c_empty TYPE progname   VALUE 'ZDZ_T_PROG_EMPTY'.
+    DATA mo_fake TYPE REF TO lcl_fake_target.
+    DATA mo_app  TYPE REF TO lcl_app.
+
+    METHODS setup.
+    METHODS tadir_entry
+      IMPORTING iv_object       TYPE trobjtype
+                iv_name         TYPE sobj_name
+      RETURNING VALUE(rs_tadir) TYPE tadir.
+    METHODS local_source
+      IMPORTING iv_include       TYPE progname
+      RETURNING VALUE(rt_source) TYPE string_table.
+    "! Fake target = exact copy of the local object (same include numbers)
+    METHODS mirror_object IMPORTING is_tadir TYPE tadir.
+    "! Fake target = copy of the fixture class, method numbers reversed
+    METHODS mirror_class_renumbered IMPORTING iv_drop_method TYPE seocpdname OPTIONAL.
+    METHODS run_compare
+      IMPORTING is_tadir         TYPE tadir
+      RETURNING VALUE(rt_result) TYPE lcl_app=>tt_result.
+    METHODS result_of
+      IMPORTING it_result        TYPE lcl_app=>tt_result
+                iv_include       TYPE progname
+      RETURNING VALUE(rs_result) TYPE lcl_app=>ty_result.
+
+    METHODS include_name_encoding        FOR TESTING.
+    METHODS include_name_matches_system  FOR TESTING.
+    METHODS class_skips_cs_ct            FOR TESTING.
+    METHODS class_identical              FOR TESTING.
+    METHODS class_renumbered_is_equal    FOR TESTING.
+    METHODS class_method_missing         FOR TESTING.
+    METHODS program_identical            FOR TESTING.
+    METHODS program_changed              FOR TESTING.
+    METHODS missing_and_empty_includes   FOR TESTING.
+    METHODS rfc_error_is_not_missing     FOR TESTING.
+    METHODS package_differs              FOR TESTING.
+    METHODS no_tadir_in_target           FOR TESTING.
+    METHODS unified_diff_format          FOR TESTING.
+    METHODS trivial_source               FOR TESTING.
+ENDCLASS.
+
+CLASS ltc_compare IMPLEMENTATION.
+
+  METHOD setup.
+    p_dest  = 'FAKE'.
+    p_dry   = abap_false.
+    p_trail = abap_true.
+    p_blank = abap_true.
+    p_case  = abap_false.
+    p_comm  = abap_false.
+    p_equal = abap_true.
+    p_ctx   = 3.
+    p_xmax  = 400.
+    CLEAR: p_xpc, p_xsrv, s_incl, s_incl[].
+    mo_fake = NEW #( ).
+    mo_fake->mv_devclass = '$TMP'.
+    mo_app = NEW #( mo_fake ).
+  ENDMETHOD.
+
+  METHOD tadir_entry.
+    SELECT SINGLE * FROM tadir
+      WHERE pgmid = 'R3TR' AND object = @iv_object AND obj_name = @iv_name
+      INTO @rs_tadir.
+    IF sy-subrc <> 0.
+      cl_abap_unit_assert=>fail( msg = |Fixture { iv_object } { iv_name } missing - see abap/test in the repo| ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD local_source.
+    READ REPORT iv_include INTO rt_source STATE 'A'.
+    cl_abap_unit_assert=>assert_subrc( exp = 0 msg = |Cannot read { iv_include }| ).
+  ENDMETHOD.
+
+  METHOD mirror_object.
+    LOOP AT mo_app->get_includes( is_tadir ) INTO DATA(lv_incl).
+      SELECT SINGLE name FROM trdir WHERE name = @lv_incl INTO @DATA(lv_exists).
+      IF sy-subrc = 0.
+        mo_fake->add_source( iv_include = lv_incl it_source = local_source( lv_incl ) ).
+      ENDIF.
+    ENDLOOP.
+    IF is_tadir-object = 'CLAS'.
+      SELECT methodindx, methodname FROM tmdir
+        WHERE classname = @is_tadir-obj_name AND methodindx <> 0
+        INTO TABLE @DATA(lt_tm).
+      mo_fake->mt_tmdir = VALUE #( FOR ls_tm IN lt_tm ( methodindx = ls_tm-methodindx
+                                                        methodname = ls_tm-methodname ) ).
+    ENDIF.
+  ENDMETHOD.
+
+  METHOD mirror_class_renumbered.
+    DATA(ls_tadir) = tadir_entry( iv_object = 'CLAS' iv_name = CONV #( c_class ) ).
+    cl_oo_classname_service=>get_all_method_includes(
+      EXPORTING  clsname            = c_class
+      RECEIVING  result             = DATA(lt_mwi)
+      EXCEPTIONS OTHERS             = 1 ).
+    cl_abap_unit_assert=>assert_subrc( exp = 0 msg = 'Method includes of the fixture class not found' ).
+
+    " Section and local includes: same names in the target
+    LOOP AT mo_app->get_includes( ls_tadir ) INTO DATA(lv_incl).
+      IF line_exists( lt_mwi[ incname = lv_incl ] ).
+        CONTINUE.
+      ENDIF.
+      SELECT SINGLE name FROM trdir WHERE name = @lv_incl INTO @DATA(lv_exists).
+      IF sy-subrc = 0.
+        mo_fake->add_source( iv_include = lv_incl it_source = local_source( lv_incl ) ).
+      ENDIF.
+    ENDLOOP.
+
+    " Method includes: reversed numbering in the target (CM001 <-> CM00n)
+    SORT lt_mwi BY incname.
+    DATA(lv_count) = lines( lt_mwi ).
+    LOOP AT lt_mwi INTO DATA(ls_mwi).
+      DATA(lv_index) = lv_count - sy-tabix + 1.
+      IF ls_mwi-cpdkey-cpdname = iv_drop_method.
+        CONTINUE.
+      ENDIF.
+      APPEND VALUE #( methodindx = lv_index methodname = ls_mwi-cpdkey-cpdname ) TO mo_fake->mt_tmdir.
+      mo_fake->add_source( iv_include = mo_app->method_include_name( iv_class = c_class iv_index = lv_index )
+                           it_source  = local_source( ls_mwi-incname ) ).
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD run_compare.
+    mo_app->compare_objects( VALUE #( ( is_tadir ) ) ).
+    rt_result = mo_app->mt_result.
+    cl_abap_unit_assert=>assert_not_initial( act = rt_result msg = 'No includes compared' ).
+  ENDMETHOD.
+
+  METHOD result_of.
+    READ TABLE it_result INTO rs_result WITH KEY include = iv_include.
+    cl_abap_unit_assert=>assert_subrc( exp = 0 msg = |No result row for { iv_include }| ).
+  ENDMETHOD.
+
+  METHOD include_name_encoding.
+    DATA(lv_root) = |ZCL_DZ_T_CLASS{ repeat( val = `=` occ = 16 ) }CM|.
+    cl_abap_unit_assert=>assert_equals( exp = CONV progname( |{ lv_root }002| )
+                                        act = mo_app->method_include_name( iv_class = c_class iv_index = 2 ) ).
+    cl_abap_unit_assert=>assert_equals( exp = CONV progname( |{ lv_root }00E| )
+                                        act = mo_app->method_include_name( iv_class = c_class iv_index = 14 ) ).
+    cl_abap_unit_assert=>assert_equals( exp = CONV progname( |{ lv_root }00X| )
+                                        act = mo_app->method_include_name( iv_class = c_class iv_index = 33 ) ).
+    cl_abap_unit_assert=>assert_equals( exp = CONV progname( |{ lv_root }014| )
+                                        act = mo_app->method_include_name( iv_class = c_class iv_index = 40 ) ).
+    cl_abap_unit_assert=>assert_equals( exp = CONV progname( |{ lv_root }01A| )
+                                        act = mo_app->method_include_name( iv_class = c_class iv_index = 46 ) ).
+  ENDMETHOD.
+
+  METHOD include_name_matches_system.
+    " Encoding must match what the system itself uses (A6)
+    SELECT methodindx, methodname FROM tmdir
+      WHERE classname = @c_class AND methodindx <> 0
+      INTO TABLE @DATA(lt_tm).
+    cl_abap_unit_assert=>assert_not_initial( act = lt_tm msg = 'Fixture class has no methods' ).
+    LOOP AT lt_tm INTO DATA(ls_tm).
+      cl_abap_unit_assert=>assert_equals(
+        exp = cl_oo_classname_service=>get_method_include( VALUE #( clsname = c_class cpdname = ls_tm-methodname ) )
+        act = mo_app->method_include_name( iv_class = c_class iv_index = CONV #( ls_tm-methodindx ) )
+        msg = |Method { ls_tm-methodname }| ).
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD class_skips_cs_ct.
+    LOOP AT mo_app->get_includes( tadir_entry( iv_object = 'CLAS' iv_name = CONV #( c_class ) ) ) INTO DATA(lv_incl).
+      cl_abap_unit_assert=>assert_false(
+        act = xsdbool( strlen( lv_incl ) = 32 AND ( lv_incl+30(2) = 'CS' OR lv_incl+30(2) = 'CT' ) )
+        msg = |{ lv_incl } must not be compared| ).
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD class_identical.
+    DATA(ls_tadir) = tadir_entry( iv_object = 'CLAS' iv_name = CONV #( c_class ) ).
+    mirror_object( ls_tadir ).
+    LOOP AT run_compare( ls_tadir ) INTO DATA(ls_r).
+      cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_equal act = ls_r-status
+                                          msg = |{ ls_r-include }: { ls_r-message }| ).
+      cl_abap_unit_assert=>assert_initial( act = ls_r-include_rem msg = |{ ls_r-include } must not be remapped| ).
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD class_renumbered_is_equal.
+    " B4D/B4Q case: same methods, different CMnnn numbers (A6)
+    mirror_class_renumbered( ).
+    DATA(lt_res) = run_compare( tadir_entry( iv_object = 'CLAS' iv_name = CONV #( c_class ) ) ).
+    LOOP AT lt_res INTO DATA(ls_r).
+      cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_equal act = ls_r-status
+                                          msg = |{ ls_r-include }: { ls_r-message }| ).
+    ENDLOOP.
+    DATA(lv_mapped) = REDUCE i( INIT c = 0 FOR r IN lt_res WHERE ( include_rem IS NOT INITIAL ) NEXT c = c + 1 ).
+    cl_abap_unit_assert=>assert_equals( exp = 4 act = lv_mapped
+                                        msg = 'All 4 method includes must be mapped to another number' ).
+  ENDMETHOD.
+
+  METHOD class_method_missing.
+    mirror_class_renumbered( iv_drop_method = 'GAMMA' ).
+    DATA(lt_res) = run_compare( tadir_entry( iv_object = 'CLAS' iv_name = CONV #( c_class ) ) ).
+    DATA(lv_missing) = REDUCE i( INIT c = 0 FOR r IN lt_res WHERE ( status = lcl_app=>c_missing ) NEXT c = c + 1 ).
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lv_missing msg = 'Exactly one method must be missing' ).
+    READ TABLE lt_res INTO DATA(ls_r) WITH KEY status = lcl_app=>c_missing.
+    cl_abap_unit_assert=>assert_equals( exp = 'GAMMA' act = ls_r-method ).
+    cl_abap_unit_assert=>assert_char_cp( exp = '*GAMMA*' act = ls_r-message ).
+  ENDMETHOD.
+
+  METHOD program_identical.
+    DATA(ls_tadir) = tadir_entry( iv_object = 'PROG' iv_name = c_prog ).
+    mirror_object( ls_tadir ).
+    DATA(lt_res) = run_compare( ls_tadir ).
+    cl_abap_unit_assert=>assert_equals( exp = 3 act = lines( lt_res ) msg = 'Main program and 2 includes expected' ).
+    LOOP AT lt_res INTO DATA(ls_r).
+      cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_equal act = ls_r-status
+                                          msg = |{ ls_r-include }: { ls_r-message }| ).
+    ENDLOOP.
+  ENDMETHOD.
+
+  METHOD program_changed.
+    DATA(ls_tadir) = tadir_entry( iv_object = 'PROG' iv_name = c_prog ).
+    mirror_object( ls_tadir ).
+    ASSIGN mo_fake->mt_src[ include = c_i01 ] TO FIELD-SYMBOL(<ls_src>).
+    cl_abap_unit_assert=>assert_subrc( exp = 0 ).
+    APPEND `  WRITE / 'changed in target'.` TO <ls_src>-source.
+    DATA(ls_r) = result_of( it_result = run_compare( ls_tadir ) iv_include = c_i01 ).
+    cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_diff act = ls_r-status ).
+    cl_abap_unit_assert=>assert_differs( exp = 0 act = ls_r-first_diff ).
+  ENDMETHOD.
+
+  METHOD missing_and_empty_includes.
+    DATA(ls_tadir) = tadir_entry( iv_object = 'PROG' iv_name = c_prog ).
+    mirror_object( ls_tadir ).
+    DELETE TABLE mo_fake->mt_src WITH TABLE KEY include = c_i01.
+    DELETE TABLE mo_fake->mt_src WITH TABLE KEY include = c_empty.
+    DATA(lt_res) = run_compare( ls_tadir ).
+    cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_missing
+                                        act = result_of( it_result = lt_res iv_include = c_i01 )-status ).
+    cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_empty
+                                        act = result_of( it_result = lt_res iv_include = c_empty )-status ).
+  ENDMETHOD.
+
+  METHOD rfc_error_is_not_missing.
+    DATA(ls_tadir) = tadir_entry( iv_object = 'PROG' iv_name = c_prog ).
+    mirror_object( ls_tadir ).
+    INSERT c_i01 INTO TABLE mo_fake->mt_error.
+    DATA(ls_r) = result_of( it_result = run_compare( ls_tadir ) iv_include = c_i01 ).
+    cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_error act = ls_r-status ).
+    cl_abap_unit_assert=>assert_not_initial( act = ls_r-message ).
+  ENDMETHOD.
+
+  METHOD package_differs.
+    DATA(ls_tadir) = tadir_entry( iv_object = 'PROG' iv_name = c_prog ).
+    mirror_object( ls_tadir ).
+    mo_fake->mv_devclass = 'ZOTHER'.
+    LOOP AT run_compare( ls_tadir ) INTO DATA(ls_r).
+      cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_equal act = ls_r-status ).
+      cl_abap_unit_assert=>assert_true( act = ls_r-pkg_diff msg = |{ ls_r-include }| ).
+      cl_abap_unit_assert=>assert_equals( exp = 'ZOTHER' act = ls_r-devclass_rem ).
+      cl_abap_unit_assert=>assert_char_cp( exp = '*ZOTHER*' act = ls_r-message ).
+    ENDLOOP.
+    cl_abap_unit_assert=>assert_equals( exp = 1 act = lines( mo_app->mt_pkg_diff ) ).
+  ENDMETHOD.
+
+  METHOD no_tadir_in_target.
+    DATA(ls_tadir) = tadir_entry( iv_object = 'PROG' iv_name = c_prog ).
+    mirror_object( ls_tadir ).
+    CLEAR mo_fake->mv_devclass.
+    DATA(ls_r) = result_of( it_result = run_compare( ls_tadir ) iv_include = c_prog ).
+    cl_abap_unit_assert=>assert_true( act = ls_r-pkg_diff ).
+    cl_abap_unit_assert=>assert_initial( act = ls_r-devclass_rem ).
+    cl_abap_unit_assert=>assert_char_cp( exp = '*No TADIR*' act = ls_r-message ).
+  ENDMETHOD.
+
+  METHOD unified_diff_format.
+    " Same example as the probe of SVRS_COMPUTE_DELTA_REPS (A4)
+    DATA(lt_act) = mo_app->unified_diff(
+      it_old       = VALUE #( ( `a` ) ( `b` ) ( `c` ) ( `d` ) ( `e` ) ( `f` ) )
+      it_new       = VALUE #( ( `a` ) ( `c` ) ( `NEW1` ) ( `d` ) ( `e-mod` ) ( `f` ) ( `g` ) )
+      iv_old_label = `OLD`
+      iv_new_label = `NEW` ).
+    cl_abap_unit_assert=>assert_equals(
+      act = lt_act
+      exp = VALUE string_table( ( `--- OLD` ) ( `+++ NEW` ) ( `@@ -1,6 +1,7 @@` )
+                                ( ` a` ) ( `-b` ) ( ` c` ) ( `+NEW1` ) ( ` d` )
+                                ( `-e` ) ( `+e-mod` ) ( ` f` ) ( `+g` ) ) ).
+  ENDMETHOD.
+
+  METHOD trivial_source.
+    cl_abap_unit_assert=>assert_true( act = mo_app->is_trivial( local_source( c_empty ) ) ).
+    cl_abap_unit_assert=>assert_false( act = mo_app->is_trivial( local_source( c_i01 ) ) ).
+    cl_abap_unit_assert=>assert_true(
+      act = mo_app->is_trivial( VALUE #( ( `* comment` ) ( `` ) ( `   " also a comment` ) ) ) ).
+  ENDMETHOD.
+
+ENDCLASS.
+
+CLASS ltc_loopback DEFINITION FINAL FOR TESTING RISK LEVEL HARMLESS DURATION SHORT.
+  PRIVATE SECTION.
+    METHODS all_fixtures_equal FOR TESTING.
+ENDCLASS.
+
+CLASS ltc_loopback IMPLEMENTATION.
+
+  METHOD all_fixtures_equal.
+    " Real RFC calls to the own system (destination NONE): exercises
+    " RFC_SYSTEM_INFO, SVRS_GET_VERSION_REPS_40, RPY_PROGRAM_READ and
+    " RFC_READ_TABLE on TADIR/TMDIR end to end. Same system on both
+    " sides, so every include must be EQUAL. Would have caught (A5).
+    DATA lt_tadir TYPE lcl_app=>tt_tadir.
+
+    p_dest  = 'NONE'.
+    p_dry   = abap_false.
+    p_trail = abap_true.
+    p_blank = abap_true.
+    p_case  = abap_false.
+    p_comm  = abap_false.
+    p_equal = abap_true.
+    p_ctx   = 3.
+    p_xmax  = 400.
+    CLEAR: p_xpc, p_xsrv, s_incl, s_incl[].
+
+    DATA(lo_target) = NEW lcl_rfc_target( iv_dest = 'NONE' iv_allow_self = abap_true ).
+    cl_abap_unit_assert=>assert_initial( act = lo_target->lif_target~connect( ) ).
+    DATA(lo_app) = NEW lcl_app( lo_target ).
+
+    SELECT * FROM tadir
+      WHERE pgmid = 'R3TR'
+        AND obj_name IN ( 'ZDZ_T_PROG', 'ZCL_DZ_T_CLASS', 'ZIF_DZ_T_INTF' )
+      INTO TABLE @lt_tadir.
+    cl_abap_unit_assert=>assert_equals( exp = 3 act = lines( lt_tadir ) msg = 'Fixtures missing - see abap/test' ).
+
+    lo_app->compare_objects( lt_tadir ).
+
+    cl_abap_unit_assert=>assert_false( act = lo_app->mv_meth_off msg = lo_app->mv_meth_info ).
+    cl_abap_unit_assert=>assert_false( act = lo_app->mv_pkg_off  msg = lo_app->mv_pkg_info ).
+    cl_abap_unit_assert=>assert_not_initial( act = lo_app->mt_result ).
+    LOOP AT lo_app->mt_result INTO DATA(ls_r).
+      cl_abap_unit_assert=>assert_equals( exp = lcl_app=>c_equal act = ls_r-status
+                                          msg = |{ ls_r-include } via { ls_r-via }: { ls_r-message }| ).
+      cl_abap_unit_assert=>assert_false( act = ls_r-pkg_diff msg = |{ ls_r-include }| ).
+    ENDLOOP.
+    cl_abap_unit_assert=>assert_true( act = xsdbool( line_exists( lo_app->mt_result[ via = 'VRS' ] ) )
+                                      msg = 'Program includes must be read via version management' ).
+    cl_abap_unit_assert=>assert_true( act = xsdbool( line_exists( lo_app->mt_result[ via = 'RPY' ] ) )
+                                      msg = 'Class/interface includes must be read via RPY_PROGRAM_READ' ).
+  ENDMETHOD.
+
+ENDCLASS.
+
 START-OF-SELECTION.
-  NEW lcl_app( )->run( ).
+  NEW lcl_app( NEW lcl_rfc_target( p_dest ) )->run( ).
 
 *----------------------------------------------------------------------*
 * Text elements (SE38 -> Goto -> Text Elements), max. 30 characters
